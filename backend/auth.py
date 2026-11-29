@@ -574,17 +574,30 @@ def build_router(db):
 
     @router.delete("/users/{user_id}")
     async def delete_user(user_id: str, user=Depends(owner_only)):
+        """Remove a login so the person cannot open the app.
+
+        Their JWT fails on the next API call (`User not found`). Seed will not
+        recreate a tombstoned account. Staff & Reports is separate — terminate
+        there if leads must move to Showroom Admin.
+        """
         if user_id == user["userId"]:
             raise HTTPException(400, "Cannot delete yourself")
         target = await db.users.find_one({"userId": user_id})
-        if target and target.get("role") == "owner":
+        if not target:
+            raise HTTPException(404, "User not found")
+        if target.get("role") == "owner":
             owners = await db.users.count_documents({"role": "owner"})
             if owners <= 1:
                 raise HTTPException(400, "Cannot delete the last owner")
-        if target:
-            await _remember_deleted_user(db, target)
+        await _remember_deleted_user(db, target)
         await db.users.delete_one({"userId": user_id})
-        return {"ok": True}
+        return {
+            "ok": True,
+            "userId": user_id,
+            "name": str(target.get("name") or "").strip(),
+            "loginId": str(target.get("loginId") or "").strip(),
+            "email": str(target.get("email") or "").strip(),
+        }
 
     router.current_user = current_user
     router.owner_only = owner_only

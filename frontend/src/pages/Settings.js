@@ -193,13 +193,18 @@ export default function Settings() {
       loadUsers();
     } catch (e) { toast.error(apiErrorMessage(e, "Failed")); }
   };
-  const removeUser = async (id) => {
+  const removeUser = async (row) => {
+    const label = row?.name || row?.loginId || row?.email || "this login";
+    const ok = window.confirm(
+      `Remove access for ${label}?\n\nThey will not be able to sign in or keep using Euler CRM. `
+      + `This only deletes the login — use Staff & Reports terminate if their leads should move to Showroom Admin.`);
+    if (!ok) return;
     try {
-      await del(`/auth/users/${id}`);
-      toast.success("User removed");
+      await del(`/auth/users/${row.userId}`);
+      toast.success(`Access removed · ${label}`);
       loadUsers();
     } catch (e) {
-      toast.error(apiErrorMessage(e, "Could not remove user"));
+      toast.error(apiErrorMessage(e, "Could not remove access"));
     }
   };
 
@@ -345,6 +350,8 @@ export default function Settings() {
             After they log in they can change their password. If someone cannot
             sign in, use Reset password — the new password is shown once and is
             not stored where this screen can read it back.
+            {" "}When someone <b>leaves</b>, use <b>Remove access</b> so they cannot open the app.
+            That deletes the login only — terminate them on Staff & Reports to move leads to Showroom Admin.
             {" "}For an <b>OEM Finance</b> login type the name — they are not on Staff & Reports.
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end mb-4">
@@ -410,7 +417,17 @@ export default function Settings() {
                       : "bg-blue-50 text-blue-700 ring-blue-600/20";
                 return <Badge tone={tone}>{r.role}</Badge>;
               } },
-              { key: "act", label: "", align: "right", render: (r) => <button data-testid={`del-user-${r.email}`} onClick={() => removeUser(r.userId)} className="text-red-500 hover:text-red-700"><Trash2 size={15} /></button> },
+              { key: "act", label: "Access", align: "right", render: (r) => (
+                <button
+                  type="button"
+                  data-testid={`del-user-${r.loginId || r.email || r.userId}`}
+                  title="Remove access — they cannot sign in"
+                  onClick={() => removeUser(r)}
+                  className="inline-flex items-center gap-1 text-red-600 hover:text-red-800 text-xs font-semibold"
+                >
+                  <Trash2 size={14} /> Remove
+                </button>
+              ) },
             ]}
             rows={users}
           />
