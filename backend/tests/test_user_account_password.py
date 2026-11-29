@@ -327,6 +327,40 @@ async def test_deleted_user_is_not_recreated_by_seed(client):
 
 
 @pytest.mark.asyncio
+async def test_deleted_login_cannot_sign_in_or_use_old_token(client):
+    """Owner Remove access must cut the app off for a leaver immediately."""
+    created = await client.post("/api/auth/users", json={
+        "name": "Leaver Exec", "loginId": "leaver.exec", "password": "desk#441",
+        "role": "executive",
+    })
+    assert created.status_code == 200, created.text
+    uid = created.json()["userId"]
+    login = await client.post("/api/auth/login",
+                              json={"email": "leaver.exec", "password": "desk#441"})
+    assert login.status_code == 200, login.text
+    token = login.json()["token"]
+
+    gone = await client.delete(f"/api/auth/users/{uid}")
+    assert gone.status_code == 200, gone.text
+    assert gone.json().get("ok") is True
+    assert gone.json().get("loginId") == "leaver.exec"
+
+    again = await client.post("/api/auth/login",
+                              json={"email": "leaver.exec", "password": "desk#441"})
+    assert again.status_code == 401, again.text
+
+    blocked = await client.get(
+        "/api/auth/users", headers={"Authorization": f"Bearer {token}"})
+    assert blocked.status_code == 401, blocked.text
+
+
+@pytest.mark.asyncio
+async def test_delete_missing_user_is_404(client):
+    r = await client.delete("/api/auth/users/no-such-user-id")
+    assert r.status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_ping_is_public(client):
     r = await client.get("/api/ping")
     assert r.status_code == 200, r.text

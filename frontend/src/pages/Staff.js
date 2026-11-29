@@ -38,8 +38,8 @@ export default function Staff() {
 
   const remove = async (r) => {
     const ok = window.confirm(
-      `Terminate and remove ${r.name}?\n\nAny leads assigned to them move to Showroom Admin. Their Staff row is deleted.`
-        + (r.email ? " A matching login email in Settings is removed too." : ""));
+      `Terminate and remove ${r.name}?\n\nAny leads assigned to them move to Showroom Admin. Their Staff row is deleted. `
+      + `Their Settings login is removed too (matched by email or unique name) so they cannot open the app.`);
     if (!ok) return;
     try {
       const res = await del(`/staff/${r.staffId}`);

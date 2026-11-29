@@ -190,3 +190,24 @@ async def test_terminate_removes_matching_login_email(client):
     lead = await server.db.leads.find_one({"leadId": "LD-TERM-LOGIN"})
     assert lead["executive"]
     assert lead["executive"] != "Gone Login"
+
+
+@pytest.mark.asyncio
+async def test_terminate_removes_login_matched_by_unique_name(client):
+    """Staff often have User ID only — no email on the Staff row."""
+    await _ensure_showroom_admin(client)
+    await server.db.users.delete_many({"loginIdNorm": "name.only.leaver"})
+    created = await client.post("/api/auth/users", json={
+        "name": "Name Only Leaver", "loginId": "name.only.leaver",
+        "password": "desk#441", "role": "executive"})
+    assert created.status_code == 200, created.text
+    exec_row = await _add_exec(client, "Name Only Leaver")
+    assert not exec_row.get("email")
+
+    r = await client.delete(f"/api/staff/{exec_row['staffId']}")
+    assert r.status_code == 200, r.text
+    assert r.json()["loginRemoved"] is True
+    assert await server.db.users.find_one({"loginIdNorm": "name.only.leaver"}) is None
+    blocked = await client.post("/api/auth/login", json={
+        "email": "name.only.leaver", "password": "desk#441"})
+    assert blocked.status_code == 401

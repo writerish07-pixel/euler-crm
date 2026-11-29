@@ -17108,14 +17108,30 @@ async def _reassign_staff_leads_to_showroom_admin(from_name: str, to_name: str, 
 
 
 async def _remove_linked_login_for_staff(staff_row) -> bool:
-    """Drop the Settings login that matches this staff email (not owners)."""
+    """Drop the Settings login for this staff person (not owners).
+
+    Prefer email match. If the Staff row has no email (common — login is User
+    ID only), take the unique non-owner user whose name folds to the staff name
+    so terminate still cuts app access.
+    """
+    import auth as authmod
+    user = None
     email = str((staff_row or {}).get("email") or "").strip().lower()
-    if not email or "@" not in email:
-        return False
-    user = await db.users.find_one({"email": email})
+    if email and "@" in email:
+        user = await db.users.find_one({"email": email})
+    if not user:
+        fold = _norm_name((staff_row or {}).get("name"))
+        if fold:
+            hits = []
+            async for u in db.users.find({}):
+                if str(u.get("role") or "").lower() == "owner":
+                    continue
+                if _norm_name(u.get("name")) == fold:
+                    hits.append(u)
+            if len(hits) == 1:
+                user = hits[0]
     if not user or str(user.get("role") or "").lower() == "owner":
         return False
-    import auth as authmod
     await authmod._remember_deleted_user(db, user)
     await db.users.delete_one({"userId": user["userId"]})
     return True
