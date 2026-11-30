@@ -5022,6 +5022,7 @@ async def list_leads(status: Optional[str] = None, q: Optional[str] = None,
                      followup: Optional[bool] = False,
                      scope: Optional[str] = None,
                      outstanding: Optional[bool] = False,
+                     executive: Optional[str] = None,
                      user=Depends(current_user)):
     await _ensure_pending_deals_parked()
     query = {"dealApprovalPending": {"$ne": True}}
@@ -5070,6 +5071,11 @@ async def list_leads(status: Optional[str] = None, q: Optional[str] = None,
     # Owner, Sales GM, Showroom Admin and Accounts see all.
     if _is_scoped_sales(user):
         leads = await _leads_for_scoped_viewer(leads, user)
+    # Optional executive name filter (Field / Owner / GM scoreboard → register).
+    # Applied after role scoping so a TL cannot widen past their team.
+    exec_want = _norm_name(executive or "")
+    if exec_want:
+        leads = [l for l in leads if _norm_name(l.get("executive")) == exec_want]
     leads = _exclude_parked_deals(leads)
     leads = _apply_lead_list_scope(leads, _lead_list_scope(followup, scope))
     period = _parse_period(month, year)
