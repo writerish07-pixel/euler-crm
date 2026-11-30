@@ -146,8 +146,7 @@ async def test_live_location_endpoint_refreshes_from_coulson(client, monkeypatch
         "liveLat": 26.0, "liveLng": 75.0, "hasLiveLocation": True,
     })
 
-    def fake_transit(token, vehicle_status, limit=200, **k):
-        assert vehicle_status == "IN_TRANSIT"
+    def fake_transit(token, limit=200, **k):
         return [{
             "chassis": chassis,
             "live_location": {"lat": "27.1", "long": "76.2"},
@@ -158,7 +157,7 @@ async def test_live_location_endpoint_refreshes_from_coulson(client, monkeypatch
         return "fake-token", "test"
 
     monkeypatch.setattr(oem_sync, "_access_token", tok)
-    monkeypatch.setattr(coulson_client, "fetch_inventory_by_status", fake_transit)
+    monkeypatch.setattr(coulson_client, "fetch_transit_inventory", fake_transit)
 
     r = await client.get(f"/api/inventory/transit/{chassis}/live-location")
     assert r.status_code == 200, r.text
@@ -168,6 +167,75 @@ async def test_live_location_endpoint_refreshes_from_coulson(client, monkeypatch
     assert abs(body["liveLng"] - 76.2) < 1e-6
     stored = await server.db.oem_inventory_transit.find_one({"chassis": chassis})
     assert abs(stored["liveLat"] - 27.1) < 1e-6
+
+
+@pytest.mark.asyncio
+async def test_refresh_without_gps_keeps_cached_pin(client, monkeypatch):
+    """Empty Coulson live_location must not wipe a pin already on the transit row."""
+    chassis = "MD9TRANSITKEEP0001"
+    await server.db.oem_inventory_transit.delete_many({"chassis": chassis})
+    await server.db.oem_inventory_transit.insert_one({
+        "chassis": chassis, "model": "Turbo", "stockStatus": "transit",
+        "liveLat": 26.5, "liveLng": 75.5, "hasLiveLocation": True,
+        "destinationCity": "Jaipur",
+    })
+
+    def fake_transit(token, limit=200, **k):
+        return [{
+            "chassis": chassis,
+            "live_location": {},
+            "destination_showroom_city": "Jaipur",
+        }]
+
+    async def tok(db, username=None, password=None):
+        return "fake-token", "test"
+
+    monkeypatch.setattr(oem_sync, "_access_token", tok)
+    monkeypatch.setattr(coulson_client, "fetch_transit_inventory", fake_transit)
+
+    r = await client.get(f"/api/inventory/transit/{chassis}/live-location")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["source"] == "cached"
+    assert abs(body["liveLat"] - 26.5) < 1e-6
+    stored = await server.db.oem_inventory_transit.find_one({"chassis": chassis})
+    assert abs(stored["liveLat"] - 26.5) < 1e-6
+    assert stored["hasLiveLocation"] is True
+
+
+@pytest.mark.asyncio
+async def test_sync_transit_fields_do_not_touch_yard_docs(client, monkeypatch):
+    """Yard / held replace paths stay on _inventory_doc — no live_* bleed."""
+    yard_ch = "MD9YARDONLY0000001"
+    transit_ch = "MD9TRANSITONLY0001"
+    monkeypatch.setattr(coulson_client, "login", lambda u, p: "fake-token")
+    monkeypatch.setattr(coulson_client, "fetch_sap_models", lambda token: [])
+    monkeypatch.setattr(
+        coulson_client, "fetch_present_inventory",
+        lambda token, limit=200, **k: [{"chassis": yard_ch, "model": "Turbo"}])
+    monkeypatch.setattr(coulson_client, "fetch_sold_inventory", lambda token, limit=200, **k: [])
+    monkeypatch.setattr(
+        coulson_client, "fetch_transit_inventory",
+        lambda token, limit=200, **k: [{
+            "chassis": transit_ch, "model": "Turbo",
+            "live_location": {"lat": "26.1", "long": "75.1"},
+            "destination_showroom_city": "Jaipur",
+            "_coulsonStatus": "IN_TRANSIT",
+        }])
+    monkeypatch.setattr(coulson_client, "fetch_held_inventory", lambda token, limit=200, **k: [])
+    monkeypatch.setattr(coulson_client, "fetch_pdi_pending_sold",
+                        lambda token, limit=200, **k: [])
+    await server.oem_sync.save_credentials(server.db, "dealer.user", "secret")
+
+    result = await oem_sync.sync_from_coulson(server.db)
+    assert result.get("ok") is True
+    yard = await server.db.oem_inventory.find_one({"chassis": yard_ch})
+    assert yard is not None
+    assert "liveLat" not in yard
+    assert "hasLiveLocation" not in yard
+    transit = await server.db.oem_inventory_transit.find_one({"chassis": transit_ch})
+    assert transit["hasLiveLocation"] is True
+    assert await server.db.oem_inventory.count_documents({"chassis": transit_ch}) == 0
 
 
 @pytest.mark.asyncio

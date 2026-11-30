@@ -4600,7 +4600,8 @@ async def refresh_transit_live_location(db, chassis: str) -> dict:
     """Pull one chassis from Coulson In Transit and refresh stored GPS.
 
     Falls back to the last synced Mongo row when Coulson is unreachable so the
-    desk can still open the map from the previous sync.
+    desk can still open the map from the previous sync. Never blank a good
+    cached pin when Coulson omits live_location on a transient pull.
     """
     ch = _norm_chassis(chassis)
     if not ch:
@@ -4618,22 +4619,22 @@ async def refresh_transit_live_location(db, chassis: str) -> dict:
     if token:
         try:
             match = None
+            # Same source as OEM sync In Transit — not Present/Sold lookup
+            # (fetch_vehicle_by_chassis prefers PRESENT/SOLD and has no GPS).
             rows = await asyncio.to_thread(
-                coulson_client.fetch_inventory_by_status, token, "IN_TRANSIT",
+                coulson_client.fetch_transit_inventory, token,
                 coulson_client.INVENTORY_PAGE) or []
             for row in rows:
                 if _norm_chassis(vehicle_chassis(row) or (row or {}).get("chassis")) == ch:
                     match = row
                     break
-            if match is None:
-                match = await asyncio.to_thread(
-                    coulson_client.fetch_vehicle_by_chassis, token, ch)
             if match:
                 live = _transit_live_fields(match)
                 live["syncedAt"] = stamp
-                filt = {"chassis": stored.get("chassis") or ch}
-                if stored:
-                    await db.oem_inventory_transit.update_one(filt, {"$set": live})
+                # Only persist when we have a real pin — never wipe a synced GPS.
+                if stored and live.get("hasLiveLocation"):
+                    await db.oem_inventory_transit.update_one(
+                        {"chassis": stored.get("chassis") or ch}, {"$set": live})
         except coulson_client.CoulsonError:
             log.exception("Coulson transit live-location refresh failed for %s", ch)
         except Exception:
