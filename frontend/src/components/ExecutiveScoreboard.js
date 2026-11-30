@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
 import { get } from "../lib/api";
 import { periodParams } from "../lib/period";
 import { Card, Table, Badge } from "./ui";
@@ -15,6 +16,18 @@ export function useMonthlyScoreboard(month, year) {
   return rows;
 }
 
+/** Build Lead Register URL for one executive (Field scoreboard → register chain). */
+export function executiveLeadRegisterPath(executive, { month, year, from } = {}) {
+  const name = String(executive || "").trim();
+  if (!name) return "/leads";
+  const q = new URLSearchParams();
+  q.set("executive", name);
+  if (month) q.set("month", month);
+  else if (year) q.set("year", year);
+  if (from) q.set("from", from);
+  return `/leads?${q.toString()}`;
+}
+
 /** Per-executive volume for a picked month / YTD / all. */
 export default function ExecutiveScoreboard({
   rows = [],
@@ -22,10 +35,14 @@ export default function ExecutiveScoreboard({
   subtitle = "",
   hygieneByExec = null,
   empty = "No executives in this period",
+  /** When set, executive name (and row) opens Lead Register filtered to that exec. */
+  executiveHref = null,
   children,
 }) {
+  const navigate = useNavigate();
   const live = hygieneByExec || {};
   const showHygiene = Boolean(hygieneByExec);
+  const linkTo = typeof executiveHref === "function" ? executiveHref : null;
   return (
     <Card className="p-5 mt-6" data-testid="exec-period-scoreboard">
       <h3 className="font-heading font-bold text-ink mb-1">{title}</h3>
@@ -34,8 +51,25 @@ export default function ExecutiveScoreboard({
       <Table
         rowKey="executive"
         empty={empty}
+        onRowClick={linkTo ? (r) => {
+          if (!r?.executive) return;
+          navigate(linkTo(r));
+        } : undefined}
         columns={[
-          { key: "executive", label: "Executive", render: (r) => <span className="font-semibold">{r.executive}</span> },
+          { key: "executive", label: "Executive", render: (r) => (
+            linkTo && r.executive ? (
+              <Link
+                to={linkTo(r)}
+                data-testid={`exec-scoreboard-link-${r.executive}`}
+                className="font-semibold text-cobalt hover:underline"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {r.executive}
+              </Link>
+            ) : (
+              <span className="font-semibold">{r.executive}</span>
+            )
+          ) },
           { key: "leads", label: "Leads", align: "right" },
           { key: "bookings", label: "Books", align: "right" },
           { key: "deliveries", label: "Del.", align: "right" },

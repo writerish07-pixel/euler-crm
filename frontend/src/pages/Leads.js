@@ -1,12 +1,12 @@
 import React, { useEffect, useState, useCallback, useRef } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Plus, ChevronRight, Upload } from "lucide-react";
 import ReportActions from "../components/ReportActions";
 import { toast } from "sonner";
 import { get, apiErrorMessage } from "../lib/api";
 import { loadList } from "../lib/loadList";
 import { inr } from "../lib/format";
-import { PageHeader, Button, Table, Badge, Input } from "../components/ui";
+import { PageHeader, Button, Table, Badge, Input, Select } from "../components/ui";
 import LeadDrawer from "./LeadDrawer";
 import LeadImport from "./LeadImport";
 import NewLeadDrawer from "./NewLeadDrawer";
@@ -28,18 +28,22 @@ export default function Leads({ followup = false }) {
   const [status, setStatus] = useState("all");
   const [needsUpdateOnly, setNeedsUpdateOnly] = useState(() => searchParams.get("needsUpdate") === "1");
   const [outstandingOnly, setOutstandingOnly] = useState(() => searchParams.get("outstanding") === "1");
+  const [executive, setExecutive] = useState(() => searchParams.get("executive") || "");
+  const fromField = searchParams.get("from") === "field";
   const [q, setQ] = useState("");
   const [active, setActive] = useState(null);
   const [proceed, setProceed] = useState(null);
   const [showNew, setShowNew] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [masters, setMasters] = useState(null);
-  const period = usePeriodState();
+  const period = usePeriodState(searchParams.get("month") || "", searchParams.get("year") || "");
   const statusFilters = followup ? FOLLOWUP_STATUS_FILTERS : REGISTER_STATUS_FILTERS;
   // Search after typing stops, and keep only the newest answer — an older,
   // slower reply must not replace the list for what is in the box now.
   const searchQ = useDebouncedValue(q.trim(), 300);
   const loadSeq = useRef(0);
+  const showExecFilter = !isExecutive;
+  const execOptions = masters?.executives || [];
 
   const load = useCallback(() => {
     const seq = ++loadSeq.current;
@@ -48,8 +52,9 @@ export default function Leads({ followup = false }) {
       status, q: searchQ || undefined, ...period.params,
       ...(followup ? { followup: 1 } : {}),
       ...(!followup && outstandingOnly ? { outstanding: 1 } : {}),
+      ...(executive ? { executive } : {}),
     }, followup ? "Could not load follow-up leads" : "Could not load leads");
-  }, [status, searchQ, period.params, followup, outstandingOnly]);
+  }, [status, searchQ, period.params, followup, outstandingOnly, executive]);
 
   useEffect(() => { load(); }, [load]);
   useEffect(() => { get("/masters").then(setMasters).catch(() => {}); }, []);
@@ -68,6 +73,9 @@ export default function Leads({ followup = false }) {
     setOutstandingOnly(on);
     return undefined;
   }, [searchParams, followup]);
+  useEffect(() => {
+    setExecutive(searchParams.get("executive") || "");
+  }, [searchParams]);
 
   const toggleOutstanding = () => {
     setOutstandingOnly((v) => {
@@ -78,6 +86,18 @@ export default function Leads({ followup = false }) {
       setSearchParams(next, { replace: true });
       return nextVal;
     });
+  };
+
+  const setExecutiveFilter = (name) => {
+    const nextName = String(name || "").trim();
+    setExecutive(nextName);
+    const next = new URLSearchParams(searchParams);
+    if (nextName) next.set("executive", nextName);
+    else {
+      next.delete("executive");
+      next.delete("from");
+    }
+    setSearchParams(next, { replace: true });
   };
 
   const openLead = (r) => { setActive(r.leadId); };
@@ -193,10 +213,10 @@ export default function Leads({ followup = false }) {
       <PageHeader
         title={followup ? "Follow-up Lead Register" : (outstandingOnly ? "Lead Outstanding Register" : "Lead Register")}
         subtitle={followup
-          ? `${shown.length} enquiries · Convert to booking (Owner / GM approve a discount) to land on Lead Register${pendingN ? ` · ${pendingN} to Proceed` : ""}`
+          ? `${shown.length} enquiries · Convert to booking (Owner / GM approve a discount) to land on Lead Register${pendingN ? ` · ${pendingN} to Proceed` : ""}${executive ? ` · ${executive}` : ""}`
           : outstandingOnly
-            ? `${shown.length} leads with customer outstanding · click a row to open the file`
-            : `${shown.length} booked files · ${shown.reduce((n, r) => n + (Number(r.vehicleCount || (r.units || []).length) || 1), 0)} vehicles${isField ? " · field view" : ""}${pendingN ? ` · ${pendingN} to Proceed` : ""}${updateN ? ` · ${updateN} need update` : ""}`}
+            ? `${shown.length} leads with customer outstanding · click a row to open the file${executive ? ` · ${executive}` : ""}`
+            : `${shown.length} booked files · ${shown.reduce((n, r) => n + (Number(r.vehicleCount || (r.units || []).length) || 1), 0)} vehicles${isField ? " · field view" : ""}${pendingN ? ` · ${pendingN} to Proceed` : ""}${updateN ? ` · ${updateN} need update` : ""}${executive ? ` · ${executive}` : ""}`}
         actions={<div className="flex gap-2">
           <ReportActions onRefresh={load} />
           {!isField && !isExecutive && (
@@ -207,6 +227,36 @@ export default function Leads({ followup = false }) {
           )}
         </div>}
       />
+
+      {(fromField || executive) && (
+        <nav
+          className="mb-3 flex flex-wrap items-center gap-1.5 text-xs text-ink-soft"
+          data-testid="lead-register-exec-chain"
+          aria-label="Register filter path"
+        >
+          {fromField ? (
+            <Link to="/field" className="text-cobalt hover:underline font-medium" data-testid="back-to-field-dashboard">
+              Field Dashboard
+            </Link>
+          ) : (
+            <span className="font-medium text-ink">Lead Register</span>
+          )}
+          {executive ? (
+            <>
+              <ChevronRight size={12} className="text-ink-faint shrink-0" />
+              <span className="font-semibold text-ink" data-testid="chain-executive-name">{executive}</span>
+              <button
+                type="button"
+                data-testid="clear-executive-filter"
+                onClick={() => setExecutiveFilter("")}
+                className="ml-1 text-cobalt hover:underline"
+              >
+                Clear
+              </button>
+            </>
+          ) : null}
+        </nav>
+      )}
 
       <PeriodBar month={period.month} year={period.year} onChange={period.onChange} />
 
@@ -241,6 +291,22 @@ export default function Leads({ followup = false }) {
             </button>
           ))}
         </div>
+        {showExecFilter && (
+          <Select
+            data-testid="filter-executive"
+            value={executive}
+            onChange={(e) => setExecutiveFilter(e.target.value)}
+            className="w-full sm:w-auto sm:min-w-[11rem] max-w-[16rem]"
+          >
+            <option value="">All executives</option>
+            {execOptions.map((name) => (
+              <option key={name} value={name}>{name}</option>
+            ))}
+            {executive && !execOptions.includes(executive) ? (
+              <option value={executive}>{executive}</option>
+            ) : null}
+          </Select>
+        )}
         <div className="w-full sm:flex-1 sm:min-w-[200px]">
           <Input data-testid="lead-search" type="search" enterKeyHint="search" placeholder="Search name / mobile / ID…" value={q} onChange={(e) => setQ(e.target.value)} />
         </div>

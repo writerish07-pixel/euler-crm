@@ -6,24 +6,33 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 
 const mockAuth = { isField: false, isExecutive: false, isShowroomAdmin: false, canManageShowroom: false };
+const leadGets = [];
 
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
 jest.mock("sonner", () => ({ toast: { error: jest.fn(), success: jest.fn() } }));
 jest.mock("../lib/api", () => ({
-  get: (url) => {
-    if (String(url) === "/leads" || String(url).indexOf("/leads") === 0) {
-      return Promise.resolve([
+  get: (url, params) => {
+    const path = String(url);
+    if (path === "/leads" || path.indexOf("/leads") === 0) {
+      leadGets.push({ url: path, params: params || {} });
+      const rows = [
         {
           leadId: "LD26001001", customerName: "Approved Singh", currentStatus: "Booked",
           executive: "Amit", needsUpdate: true, dealVerifyMismatch: true,
           updateFlags: [{ code: "kyc", message: "KYC missing: Aadhaar front" }],
         },
         { leadId: "LD26001002", customerName: "Ready Ram", currentStatus: "Contacted", executive: "Amit", needsUpdate: false, updateFlags: [] },
-      ]);
+        {
+          leadId: "LD26001003", customerName: "Devang Deal", currentStatus: "Booked",
+          executive: "Devang", needsUpdate: false, updateFlags: [],
+        },
+      ];
+      const exec = params && params.executive;
+      return Promise.resolve(exec ? rows.filter((r) => r.executive === exec) : rows);
     }
-    if (String(url) === "/masters") {
-      return Promise.resolve({ executives: ["Amit"], models: ["Turbo Max"] });
+    if (path === "/masters") {
+      return Promise.resolve({ executives: ["Amit", "Devang"], models: ["Turbo Max"] });
     }
     return Promise.resolve([]);
   },
@@ -48,13 +57,13 @@ jest.mock("../context/AuthContext", () => ({
 
 import Leads from "./Leads";
 
-async function renderLeads(followup = false) {
+async function renderLeads(followup = false, initialEntry = "/leads") {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
   await act(async () => {
     root.render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[initialEntry]}>
         <Leads followup={followup} />
       </MemoryRouter>,
     );
@@ -65,6 +74,7 @@ async function renderLeads(followup = false) {
 
 afterEach(() => {
   document.body.innerHTML = "";
+  leadGets.length = 0;
   mockAuth.isShowroomAdmin = false;
   mockAuth.isExecutive = false;
   mockAuth.isField = false;
@@ -124,5 +134,40 @@ test("showroom admin sees exact update gaps and can filter to those leads", asyn
   await act(async () => { chip.click(); });
   expect(host.textContent).toMatch(/Approved Singh/);
   expect(host.textContent).not.toMatch(/Ready Ram/);
+  await act(async () => { root.unmount(); });
+});
+
+test("lead register shows executive filter and passes it to the API", async () => {
+  const { host, root } = await renderLeads();
+  const sel = document.querySelector('[data-testid="filter-executive"]');
+  expect(sel).toBeTruthy();
+  await act(async () => {
+    sel.value = "Devang";
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+  expect(leadGets.some((g) => g.params && g.params.executive === "Devang")).toBe(true);
+  expect(host.textContent).toMatch(/Devang Deal/);
+  expect(host.textContent).not.toMatch(/Approved Singh/);
+  await act(async () => { root.unmount(); });
+});
+
+test("field scoreboard chain shows backlink and filters by executive URL", async () => {
+  mockAuth.isField = true;
+  const { host, root } = await renderLeads(
+    false, "/leads?executive=Amit&from=field&month=2026-11");
+  expect(document.querySelector('[data-testid="lead-register-exec-chain"]')).toBeTruthy();
+  expect(document.querySelector('[data-testid="back-to-field-dashboard"]')).toBeTruthy();
+  expect(document.querySelector('[data-testid="chain-executive-name"]')?.textContent).toBe("Amit");
+  expect(leadGets.some((g) => g.params && g.params.executive === "Amit")).toBe(true);
+  expect(host.textContent).toMatch(/Approved Singh/);
+  expect(host.textContent).not.toMatch(/Devang Deal/);
+  await act(async () => { root.unmount(); });
+});
+
+test("executive role hides the executive filter select", async () => {
+  mockAuth.isExecutive = true;
+  const { root } = await renderLeads();
+  expect(document.querySelector('[data-testid="filter-executive"]')).toBeFalsy();
   await act(async () => { root.unmount(); });
 });

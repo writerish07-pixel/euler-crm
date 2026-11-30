@@ -10,7 +10,9 @@ import { Card, PageHeader, StatCard, Table, Button } from "../components/ui";
 import ReportActions from "../components/ReportActions";
 import YardStockCard from "../components/YardStockCard";
 import PeriodBar from "../components/PeriodBar";
-import ExecutiveScoreboard, { useMonthlyScoreboard } from "../components/ExecutiveScoreboard";
+import ExecutiveScoreboard, {
+  useMonthlyScoreboard, executiveLeadRegisterPath,
+} from "../components/ExecutiveScoreboard";
 import { thisMonth, thisYear } from "../lib/period";
 
 /** Shared home for company ASM and RM — retail + pipeline hygiene. */
@@ -121,8 +123,11 @@ export default function FieldDashboard() {
 
       <ExecutiveScoreboard
         rows={board}
-        subtitle={`${month || year || "All"} · Book % = bookings÷leads · Del % = deliveries÷bookings. Follow-up overdue and pending delivery are live.`}
+        subtitle={`${month || year || "All"} · Click an executive to open Lead Register for that person · Book % = bookings÷leads · Del % = deliveries÷bookings. Follow-up overdue and pending delivery are live.`}
         hygieneByExec={Object.fromEntries((d.executiveScoreboard || []).map((r) => [r.executive, r]))}
+        executiveHref={(r) => executiveLeadRegisterPath(r.executive, {
+          month, year, from: "field",
+        })}
       >
         <PeriodBar month={month} year={year} onChange={({ month: m, year: y }) => { setMonth(m || ""); setYear(y || ""); }} />
       </ExecutiveScoreboard>
