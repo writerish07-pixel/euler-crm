@@ -16421,6 +16421,15 @@ async def list_transit_inventory(model: Optional[str] = None, _user=Depends(curr
     return [clean(r) for r in rows]
 
 
+@api.get("/inventory/transit/{chassis}/live-location")
+async def transit_live_location(chassis: str, _user=Depends(current_user)):
+    """Fresh Coulson GPS for one In Transit chassis (same pin as the OEM popup map)."""
+    try:
+        return await oem_sync.refresh_transit_live_location(db, chassis)
+    except coulson_client.CoulsonError as e:
+        raise HTTPException(404 if "No live location" in str(e) else 502, str(e))
+
+
 @api.get("/inventory/held")
 async def list_held_inventory(model: Optional[str] = None, _user=Depends(current_user)):
     """Coulson Booked / Pilot / Demo — on the lot, not sellable Present yard."""

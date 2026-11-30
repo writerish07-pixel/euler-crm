@@ -268,6 +268,65 @@ async def _record_sync(db, ok, error="", extra=None):
     await db["system"].update_one({"_id": "coulson"}, {"$set": patch}, upsert=True)
 
 
+def _parse_lat_lng(raw) -> tuple:
+    """Return (lat, lng) floats from a Coulson live_location / coordinate value."""
+    if raw is None or raw == "":
+        return None, None
+    if isinstance(raw, dict):
+        lat = raw.get("lat") if raw.get("lat") not in (None, "") else raw.get("latitude")
+        lng = (raw.get("long") if raw.get("long") not in (None, "")
+               else raw.get("lng") if raw.get("lng") not in (None, "")
+               else raw.get("longitude"))
+        try:
+            return float(lat), float(lng)
+        except (TypeError, ValueError):
+            return None, None
+    text = str(raw).strip()
+    if "," in text:
+        a, b = text.split(",", 1)
+        try:
+            return float(a.strip()), float(b.strip())
+        except (TypeError, ValueError):
+            return None, None
+    return None, None
+
+
+def _transit_live_fields(vehicle) -> dict:
+    """GPS + destination pins Coulson already puts on IN_TRANSIT transfer rows.
+
+    The dealer SPA chassis popup map uses live_location.lat / live_location.long
+    from the same vehicle-inventory/transfer payload — no separate map API.
+    """
+    live_lat, live_lng = _parse_lat_lng(
+        (vehicle or {}).get("live_location")
+        or (vehicle or {}).get("liveLocation"))
+    dest_lat, dest_lng = _parse_lat_lng(
+        (vehicle or {}).get("destination_showroom_location_coordinate")
+        or (vehicle or {}).get("destinationShowroomLocationCoordinate"))
+    return {
+        "liveLat": live_lat,
+        "liveLng": live_lng,
+        "hasLiveLocation": live_lat is not None and live_lng is not None,
+        "destinationLat": dest_lat,
+        "destinationLng": dest_lng,
+        "destinationCity": str(
+            (vehicle or {}).get("destination_showroom_city")
+            or (vehicle or {}).get("destinationShowroomCity")
+            or (vehicle or {}).get("showroom_city") or "").strip(),
+        "imei": str((vehicle or {}).get("imei") or "").strip(),
+        "dispatchedDate": str((vehicle or {}).get("dispatched_date")
+                              or (vehicle or {}).get("dispatchedDate") or "")[:10],
+        "hasEpodEntry": bool((vehicle or {}).get("has_epod_entry")
+                             or (vehicle or {}).get("hasEpodEntry")),
+        "realtimeOdometer": ce.num((vehicle or {}).get("realtime_odometer")
+                                   or (vehicle or {}).get("realtimeOdometer")),
+        "transferType": str((vehicle or {}).get("transfer_type")
+                            or (vehicle or {}).get("transferType") or "").strip(),
+        "coulsonVehicleId": str((vehicle or {}).get("vehicle_id")
+                                or (vehicle or {}).get("vehicleId") or "").strip(),
+    }
+
+
 def _inventory_doc(vehicle, sku, price):
     emch = str(
         vehicle.get("emch") or vehicle.get("registration_number")
@@ -502,6 +561,7 @@ async def sync_from_coulson(db, *, username=None, password=None, on_body_adopted
             sku = cat.sku_for_oem_row(oem_stub_from_vehicle(v))
         doc = _inventory_doc(v, sku, price)
         doc["stockStatus"] = "transit"
+        doc.update(_transit_live_fields(v))
         transit_docs.append(doc)
     await db.oem_inventory_transit.delete_many({})
     if transit_docs:
@@ -4509,6 +4569,82 @@ async def list_transit_inventory(db, model=None):
     if not model:
         return rows
     return [r for r in rows if str(r.get("model") or "") == str(model)]
+
+
+def _stored_transit_live(row) -> dict:
+    """Normalize a Mongo transit row (already flattened) for the map API."""
+    lat, lng = row.get("liveLat"), row.get("liveLng")
+    try:
+        lat = float(lat) if lat not in (None, "") else None
+        lng = float(lng) if lng not in (None, "") else None
+    except (TypeError, ValueError):
+        lat, lng = None, None
+    return {
+        "liveLat": lat,
+        "liveLng": lng,
+        "hasLiveLocation": lat is not None and lng is not None,
+        "destinationLat": row.get("destinationLat"),
+        "destinationLng": row.get("destinationLng"),
+        "destinationCity": str(row.get("destinationCity") or "").strip(),
+        "imei": str(row.get("imei") or "").strip(),
+        "dispatchedDate": str(row.get("dispatchedDate") or "")[:10],
+        "hasEpodEntry": bool(row.get("hasEpodEntry")),
+        "realtimeOdometer": ce.num(row.get("realtimeOdometer")),
+        "transferType": str(row.get("transferType") or "").strip(),
+        "coulsonVehicleId": str(row.get("coulsonVehicleId") or "").strip(),
+        "syncedAt": str(row.get("syncedAt") or ""),
+    }
+
+
+async def refresh_transit_live_location(db, chassis: str) -> dict:
+    """Pull one chassis from Coulson In Transit and refresh stored GPS.
+
+    Falls back to the last synced Mongo row when Coulson is unreachable so the
+    desk can still open the map from the previous sync.
+    """
+    ch = _norm_chassis(chassis)
+    if not ch:
+        raise coulson_client.CoulsonError("Chassis is required")
+    stored = await db.oem_inventory_transit.find_one({"chassis": ch})
+    if not stored:
+        async for row in db.oem_inventory_transit.find({}):
+            if _norm_chassis(row.get("chassis")) == ch:
+                stored = row
+                break
+    stored = stored or {}
+    stamp = now_iso()
+    live = {}
+    token, _src = await _access_token(db)
+    if token:
+        try:
+            match = None
+            rows = await asyncio.to_thread(
+                coulson_client.fetch_inventory_by_status, token, "IN_TRANSIT",
+                coulson_client.INVENTORY_PAGE) or []
+            for row in rows:
+                if _norm_chassis(vehicle_chassis(row) or (row or {}).get("chassis")) == ch:
+                    match = row
+                    break
+            if match is None:
+                match = await asyncio.to_thread(
+                    coulson_client.fetch_vehicle_by_chassis, token, ch)
+            if match:
+                live = _transit_live_fields(match)
+                live["syncedAt"] = stamp
+                filt = {"chassis": stored.get("chassis") or ch}
+                if stored:
+                    await db.oem_inventory_transit.update_one(filt, {"$set": live})
+        except coulson_client.CoulsonError:
+            log.exception("Coulson transit live-location refresh failed for %s", ch)
+        except Exception:
+            log.exception("Transit live-location refresh failed for %s", ch)
+    if live.get("hasLiveLocation"):
+        return {"chassis": ch, "source": "coulson", **live}
+    cached = _stored_transit_live(stored)
+    if cached.get("hasLiveLocation"):
+        return {"chassis": ch, "source": "cached", **cached}
+    raise coulson_client.CoulsonError(
+        f"No live location on file for chassis {ch}. Sync OEM Inventory and try again.")
 
 
 async def list_held_inventory(db, model=None):

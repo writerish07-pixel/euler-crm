@@ -1,11 +1,18 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { RefreshCcw } from "lucide-react";
+import { RefreshCcw, MapPin } from "lucide-react";
 import { toast } from "sonner";
 import { get, post, apiErrorMessage } from "../lib/api";
 import { inr, fmtDate, oemStampSummary } from "../lib/format";
 import { PageHeader, Table, Badge, Select, Button, Card } from "../components/ui";
 import ReportActions from "../components/ReportActions";
 import { useAuth } from "../context/AuthContext";
+
+function mapsUrl(lat, lng) {
+  const a = Number(lat);
+  const b = Number(lng);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return "";
+  return `https://www.google.com/maps?q=${encodeURIComponent(`${a},${b}`)}`;
+}
 
 const TABS = [
   ["yard", "In yard"],
@@ -28,6 +35,7 @@ export default function Inventory() {
   const [received, setReceived] = useState({ rows: [], byMonth: [], total: 0 });
   const [summary, setSummary] = useState(null);
   const [status, setStatus] = useState(null);
+  const [mapBusy, setMapBusy] = useState("");
   const [check, setCheck] = useState(null);
   const [ticks, setTicks] = useState({});
   const [model, setModel] = useState("");
@@ -89,6 +97,36 @@ export default function Inventory() {
     } catch (e) {
       toast.error(apiErrorMessage(e, "Coulson sync failed"));
     } finally { setBusy(false); }
+  };
+
+  const openTransitMap = async (row) => {
+    const chassis = row?.chassis || "";
+    if (!chassis) return;
+    const cached = mapsUrl(row.liveLat, row.liveLng);
+    setMapBusy(chassis);
+    try {
+      const loc = await get(`/inventory/transit/${encodeURIComponent(chassis)}/live-location`);
+      const url = mapsUrl(loc.liveLat, loc.liveLng) || cached;
+      if (!url) {
+        toast.error("No live location for this chassis yet — sync OEM Inventory.");
+        return;
+      }
+      window.open(url, "_blank", "noopener,noreferrer");
+      // Keep the list pin in sync with the fresh Coulson pull.
+      setTransit((prev) => prev.map((r) => (
+        r.chassis === chassis
+          ? { ...r, liveLat: loc.liveLat, liveLng: loc.liveLng, hasLiveLocation: true,
+              destinationCity: loc.destinationCity || r.destinationCity }
+          : r
+      )));
+    } catch (e) {
+      if (cached) {
+        window.open(cached, "_blank", "noopener,noreferrer");
+        toast.message("Opened last synced location (Coulson refresh unavailable)");
+      } else {
+        toast.error(apiErrorMessage(e, "Could not load live location"));
+      }
+    } finally { setMapBusy(""); }
   };
 
   const models = [...new Set([
@@ -265,6 +303,24 @@ export default function Inventory() {
             { key: "emch", label: "EMCH", mono: true },
             { key: "registrationNumber", label: "Reg. no.", mono: true, render: (r) => <span className="text-xs">{r.registrationNumber || "—"}</span> },
             { key: "chassis", label: "Chassis", mono: true, render: (r) => <span className="text-xs">{r.chassis}</span> },
+            { key: "destinationCity", label: "To", render: (r) => r.destinationCity || r.showroomCity || "—" },
+            { key: "live", label: "Live location", render: (r) => {
+              const has = r.hasLiveLocation || (r.liveLat != null && r.liveLng != null);
+              if (!has) return <span className="text-ink-faint text-xs">—</span>;
+              const loading = mapBusy === r.chassis;
+              return (
+                <button
+                  type="button"
+                  data-testid={`transit-map-${r.chassis}`}
+                  onClick={(e) => { e.stopPropagation(); openTransitMap(r); }}
+                  disabled={loading}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-cobalt hover:text-cobalt/80 disabled:opacity-60"
+                  title="Open live map (same GPS as Coulson chassis popup)"
+                >
+                  <MapPin size={14} /> {loading ? "Opening…" : "Map"}
+                </button>
+              );
+            } },
             { key: "motorNumber", label: "Motor", mono: true, render: (r) => <span className="text-xs">{r.motorNumber || "—"}</span> },
             { key: "batteryNumber", label: "Battery", mono: true, render: (r) => <span className="text-xs">{r.batteryNumber || "—"}</span> },
             { key: "exShowroom", label: "Ex-Showroom", align: "right", mono: true, render: (r) => inr(r.exShowroom) },
