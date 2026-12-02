@@ -49,7 +49,10 @@ export default function PriceMaster() {
               {inr(r.exShowroom, { decimals: 2 })}
               {r.priceSource === "oem" ? <span className="ml-1 text-[10px] text-cobalt font-semibold">OEM</span> : null}
               {Number(r.turboUplift) > 0 ? (
-                <span className="block text-[10px] text-amber-700 font-semibold">From 1 Sep {inr(r.sellingExShowroom)}</span>
+                <span className="block text-[10px] text-amber-700 font-semibold">
+                  {Math.abs(Number(r.turboUplift) - 15000) < 1 ? "From 1 Sep" : "From 1 Dec"}{" "}
+                  {inr(r.sellingExShowroom)}
+                </span>
               ) : null}
             </span>
           ) },

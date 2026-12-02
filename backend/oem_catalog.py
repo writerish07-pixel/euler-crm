@@ -70,18 +70,27 @@ def _sku(**kw):
 
 
 # Approved mapping (owner 31 Aug 2026): OEM Turbo City/FastCharge prices;
-# drop City (DAC); DV200→DV220 on Maxx/FastCharge; TR-NC / TR With GBT include
-# body; Storm HD C10 → T1250; add OEM-only SKUs; drop CRM-only Storm.
+# City (DAC) restored on Dec-2026 dealer circular; DV200→DV220 on Maxx/FastCharge;
+# TR-NC / TR With GBT include body; Storm HD C10 → T1250; add OEM-only SKUs;
+# drop CRM-only Storm.
 CATALOG: tuple[CatalogSku, ...] = (
     # ----- Turbo Max / OEM Turbo -----
+    # City (DAC) is back on the Dec-2026 dealer circular (was dropped earlier).
+    _sku(key="turbo.city.dac", crm_model="Turbo Max", crm_variant="City (DAC)", body_type="DAC",
+         oem_model="Turbo", oem_variant="City", body_class="DAC", expected_price=599999,
+         aliases=(("Turbo Max", "City Plus (DAC)"),)),
     _sku(key="turbo.city.fb", crm_model="Turbo Max", crm_variant="City (FB)", body_type="FB",
-         oem_model="Turbo", oem_variant="City", body_class="FB", expected_price=625000),
+         oem_model="Turbo", oem_variant="City", body_class="FB", expected_price=625000,
+         aliases=(("Turbo Max", "City Plus (FB)"),)),
     _sku(key="turbo.city.pv", crm_model="Turbo Max", crm_variant="City (PV)", body_type="PV",
-         oem_model="Turbo", oem_variant="City", body_class="PV", expected_price=650000),
+         oem_model="Turbo", oem_variant="City", body_class="PV", expected_price=650000,
+         aliases=(("Turbo Max", "City Plus (PV)"),)),
     _sku(key="turbo.city.hd", crm_model="Turbo Max", crm_variant="City (HD)", body_type="HD",
-         oem_model="Turbo", oem_variant="City", body_class="HD", expected_price=683000),
+         oem_model="Turbo", oem_variant="City", body_class="HD", expected_price=683000,
+         aliases=(("Turbo Max", "City Plus (HD)"),)),
     _sku(key="turbo.city.dv200", crm_model="Turbo Max", crm_variant="City (DV200)", body_type="DV200",
-         oem_model="Turbo", oem_variant="City", body_class="DV200", expected_price=685000),
+         oem_model="Turbo", oem_variant="City", body_class="DV200", expected_price=685000,
+         aliases=(("Turbo Max", "City Plus (DV200)"),)),
     _sku(key="turbo.city.tipper", crm_model="Turbo Max", crm_variant="City (Tipper)", body_type="Tipper",
          oem_model="Turbo", oem_variant="City", body_class="TIPPER", sap_excludes="DAV", expected_price=750000),
     _sku(key="turbo.city.tipper_dav", crm_model="Turbo Max", crm_variant="City (Tipper DAV)", body_type="Tipper",
@@ -247,7 +256,6 @@ CATALOG: tuple[CatalogSku, ...] = (
 
 # CRM-only rows the owner asked to drop (no OEM SKU).
 DROP_VARIANTS = (
-    ("Turbo Max", "City (DAC)"),
     ("Storm", "Storm TR (FB) Reg C10 3.3kWh"),
     ("Storm", "Storm TR (FB) Reg C10 6.6kWh"),
     ("Storm", "Storm TR (DV260) Arm C7 3.3kWh"),

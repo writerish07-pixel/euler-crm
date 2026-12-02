@@ -73,7 +73,9 @@ def test_live_oem_sync_skips_turbo_overlay():
 
 
 @pytest.mark.asyncio
-async def test_price_list_quotes_turbo_with_sept_uplift(client):
+async def test_price_list_quotes_turbo_with_sept_uplift(client, monkeypatch):
+    """Sept–Nov dealer day still quotes OEM + ₹15k (Dec circular is a separate suite)."""
+    monkeypatch.setattr(server, "today", lambda: "2026-09-15")
     body = (await client.get("/api/price-list", params={"model": "Turbo Max"})).json()
     rows = [r for g in body["models"] for r in g["rows"]]
     maxx = next(r for r in rows if r["variant"] == "Maxx (PV)")

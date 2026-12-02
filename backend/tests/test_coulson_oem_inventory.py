@@ -73,9 +73,12 @@ def test_storm_hd_c10_is_t1250():
     assert sku.oem_variant == "T1250"
 
 
-def test_city_dac_is_dropped():
-    assert ("Turbo Max", "City (DAC)") in cat.DROP_VARIANTS
-    assert cat.resolve_sku("Turbo Max", "City (DAC)") is None
+def test_city_dac_is_on_catalog():
+    """Dec-2026 circular restored City (DAC); OEM DAC load_body still maps Tipper."""
+    assert ("Turbo Max", "City (DAC)") not in cat.DROP_VARIANTS
+    sku = cat.resolve_sku("Turbo Max", "City (DAC)")
+    assert sku and sku.crm_variant == "City (DAC)"
+    assert cat.resolve_sku("Turbo Max", "City Plus (FB)").crm_variant == "City (FB)"
 
 
 def test_oem_fingerprint_turbo_city_fb():
@@ -115,7 +118,8 @@ async def test_apply_catalog_renames_and_drops(client):
 
     assert ("Turbo Max", "City (DAC)") in {(r["model"], r["variant"]) for r in rows}
     dac = next(r for r in rows if r["variant"] == "City (DAC)")
-    assert str(dac["status"]).lower() == "inactive"
+    assert str(dac["status"]).lower() == "active"
+    assert dac["exShowroom"] == 599999
 
     assert ("Turbo Max", "Maxx (DV220)") in variants
     assert ("Turbo Max", "Maxx (DV200)") not in variants
@@ -147,7 +151,7 @@ async def test_apply_catalog_renames_and_drops(client):
     assert tipper["rto"] == 5500 and tipper["insurance"] == 19000
 
     dac_variants = (await client.get("/api/price-master/variants", params={"model": "Turbo Max"})).json()
-    assert all(r["variant"] != "City (DAC)" for r in dac_variants)
+    assert any(r["variant"] == "City (DAC)" for r in dac_variants)
 
 
 @pytest.mark.asyncio
