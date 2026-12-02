@@ -8093,6 +8093,29 @@ async def _price_master_row(model, variant):
 # quoting, booking autofill and Price List add this from 1 Sep 2026.
 TURBO_EXSHOWROOM_UPLIFT = 15000
 TURBO_EXSHOWROOM_UPLIFT_FROM = "2026-09-01"
+# Absolute dealer Turbo list from 1 Dec 2026 (owner price circular).
+# Price Master still stores OEM/Coulson base — this map is the selling list only.
+TURBO_DEC_EXSHOWROOM_FROM = "2026-12-01"
+TURBO_DEC_EXSHOWROOM = {
+    "City (DAC)": 614999,
+    "City (FB)": 655000,
+    "City (PV)": 680000,
+    "City (DV200)": 720000,
+    "City (HD)": 715000,
+    "City Plus (DAC)": 614999,
+    "City Plus (FB)": 655000,
+    "City Plus (PV)": 680000,
+    "City Plus (DV200)": 720000,
+    "City Plus (HD)": 715000,
+    "Maxx (FB)": 790000,
+    "Maxx (PV)": 815000,
+    "Maxx (DV220)": 855000,
+    "Maxx (HD)": 850000,
+    "FastCharge (FB)": 890000,
+    "FastCharge (PV)": 915000,
+    "FastCharge (DV220)": 955000,
+    "FastCharge (HD)": 950000,
+}
 
 
 def _is_turbo_vehicle(model, variant=""):
@@ -8100,6 +8123,33 @@ def _is_turbo_vehicle(model, variant=""):
     if sku and str(sku.oem_model or "").strip().lower() == "turbo":
         return True
     return ce.normalize_scheme_model_key(model, variant) == "turbo"
+
+
+def _turbo_variant_label(model, variant=""):
+    """Canonical CRM Turbo variant name for Dec list / catalog lookup."""
+    sku = oem_cat.resolve_sku(model, variant)
+    if sku:
+        return str(sku.crm_variant or "").strip()
+    return str(variant or "").strip()
+
+
+def _turbo_dec_list_ex(model, variant=""):
+    """Absolute Dec-2026 selling ex-showroom, or None when this SKU is not on the circular."""
+    label = _turbo_variant_label(model, variant)
+    if label in TURBO_DEC_EXSHOWROOM:
+        return ce.round2(TURBO_DEC_EXSHOWROOM[label])
+    raw = str(variant or "").strip()
+    if raw in TURBO_DEC_EXSHOWROOM:
+        return ce.round2(TURBO_DEC_EXSHOWROOM[raw])
+    return None
+
+
+def _turbo_catalog_oem_ex(model, variant=""):
+    """OEM base from the approved catalog (pre-Sept / peel source)."""
+    sku = oem_cat.resolve_sku(model, variant)
+    if sku and ce.num(getattr(sku, "expected_price", 0)) > 0:
+        return ce.round2(ce.num(sku.expected_price))
+    return None
 
 
 def _unit_billed_date(unit=None):
@@ -8162,6 +8212,9 @@ def _stored_ex_matches_row(stored, row, as_of=None):
     if (
         not row.get("oemSyncedAt")
         and _is_turbo_vehicle(row.get("model"), row.get("variant"))
+        # Sept overlay match only while that overlay is the selling list.
+        # From 1 Dec the circular is absolute — a Sept figure must not "match".
+        and as_of < TURBO_DEC_EXSHOWROOM_FROM
         and abs(stored - ce.round2(base + TURBO_EXSHOWROOM_UPLIFT)) < 1
     ):
         return True
@@ -8192,29 +8245,46 @@ async def _stored_ex_is_another_variant(stored, model, variant, as_of=None):
 def _turbo_selling_ex(row, as_of=None):
     """List price for this vehicle on the given day.
 
-    Coulson sync writes today's list into Price Master (`oemSyncedAt`). That
-    figure already includes the Sept-2026 Turbo uplift, so do not add the
-    overlay again for current quotes. For an OEM billed day before 1 Sep 2026,
-    peel the uplift off so August deals get the August list — not today's.
-    Unsynced catalog rows still add the overlay from 1 Sep onward.
+    From 1 Dec 2026 Turbo uses the absolute dealer circular (not OEM base +
+    overlay). Sept–Nov keep the +₹15,000 overlay / Coulson sync behaviour.
+    Pre-1 Sep billed days still peel back to the August OEM list. Price Master
+    continues to store OEM/Coulson base — this function only returns selling.
     """
     base = ce.round2(ce.num((row or {}).get("exShowroom")))
     as_of = str(as_of or today())[:10]
     model = (row or {}).get("model") or (row or {}).get("oemModel") or ""
     variant = (row or {}).get("variant") or ""
     turbo = _is_turbo_vehicle(model, variant)
+    if not turbo:
+        return base
+
+    dec_list = _turbo_dec_list_ex(model, variant)
+    if as_of >= TURBO_DEC_EXSHOWROOM_FROM and dec_list is not None:
+        return dec_list
+
     if (row or {}).get("oemSyncedAt"):
+        synced_on = str(row.get("oemSyncedAt") or "")[:10]
+        # Master already holds the Dec circular — rebuild earlier months from
+        # catalog OEM (Dec deltas are not a flat ₹15k, so do not peel Dec).
+        if (
+            dec_list is not None
+            and synced_on >= TURBO_DEC_EXSHOWROOM_FROM
+            and as_of < TURBO_DEC_EXSHOWROOM_FROM
+        ):
+            oem = _turbo_catalog_oem_ex(model, variant)
+            if oem is not None:
+                if as_of < TURBO_EXSHOWROOM_UPLIFT_FROM:
+                    return oem
+                return ce.round2(oem + TURBO_EXSHOWROOM_UPLIFT)
         # Peel only when the sync itself is on/after 1 Sep — earlier Coulson
         # writes already stored the August list and must not be reduced again.
-        synced_on = str(row.get("oemSyncedAt") or "")[:10]
         if (
-            turbo
-            and as_of < TURBO_EXSHOWROOM_UPLIFT_FROM
+            as_of < TURBO_EXSHOWROOM_UPLIFT_FROM
             and synced_on >= TURBO_EXSHOWROOM_UPLIFT_FROM
         ):
             return ce.round2(max(0.0, base - TURBO_EXSHOWROOM_UPLIFT))
         return base
-    if as_of < TURBO_EXSHOWROOM_UPLIFT_FROM or not turbo:
+    if as_of < TURBO_EXSHOWROOM_UPLIFT_FROM:
         return base
     return ce.round2(base + TURBO_EXSHOWROOM_UPLIFT)
 
@@ -22334,6 +22404,8 @@ async def _run_boot_maintenance():
         if not _is_test_env():
             await _boot_step(
                 "turbo_sept_uplift", _apply_turbo_sept_uplift_to_open_leads(), timeout=45)
+            await _boot_step(
+                "turbo_dec_list", _apply_turbo_dec_list_to_open_leads(), timeout=45)
         try:
             await _repair_duplicate_finance_receipts()
         except Exception:
@@ -22642,6 +22714,78 @@ async def _apply_turbo_sept_uplift_to_open_leads():
     if lifted:
         logging.info("TURBO_SEPT_UPLIFT: applied ₹%s to %s open Turbo lead(s)",
                      TURBO_EXSHOWROOM_UPLIFT, lifted)
+    return lifted
+
+
+async def _apply_turbo_dec_list_to_open_leads():
+    """Move Active Turbo files still on the Sept list onto the 1 Dec circular.
+
+    Only when the billed/as-of day is on/after 1 Dec 2026. Delivered and
+    non-Active files are skipped. Cx Demand is never rewritten here —
+    recompute_lead keeps an agreed deal price (`useDealPrice` / cxDemand).
+    """
+    if today() < TURBO_DEC_EXSHOWROOM_FROM:
+        return 0
+    if await db.system.find_one({"_id": "turbo_dec_list"}):
+        return 0
+    lifted = 0
+    for lead in await db.leads.find({"deliveryStatus": {"$ne": "Delivered"}}).to_list(5000):
+        if _is_delivered(lead) or _acct(lead) != "Active":
+            continue
+        as_of = _lead_price_as_of(lead)
+        if as_of < TURBO_DEC_EXSHOWROOM_FROM:
+            continue
+        model = lead.get("interestedModel")
+        variant = lead.get("variant")
+        if not _is_turbo_vehicle(model, variant):
+            continue
+        dec_list = _turbo_dec_list_ex(model, variant)
+        if dec_list is None:
+            continue
+        current = ce.num(lead.get("exShowroom"))
+        if current <= 0 or abs(current - dec_list) < 0.5:
+            continue
+        row = await _price_master_row(model, variant)
+        if not row:
+            continue
+        # Only lift when the file is still on the prior dealer list (OEM base or
+        # Sept selling) — leave hand-typed / deal figures alone.
+        base = ce.round2(ce.num(row.get("exShowroom")))
+        sept = ce.round2(base + TURBO_EXSHOWROOM_UPLIFT)
+        oem = _turbo_catalog_oem_ex(model, variant)
+        sept_from_oem = ce.round2((oem or 0) + TURBO_EXSHOWROOM_UPLIFT) if oem else None
+        prior = (
+            abs(current - base) < 0.5
+            or abs(current - sept) < 0.5
+            or (sept_from_oem is not None and abs(current - sept_from_oem) < 0.5)
+        )
+        if not prior:
+            continue
+        lid = lead.get("leadId")
+        cx_before = ce.num(lead.get("cxDemand"))
+        await db.leads.update_one({"leadId": lid},
+                                  {"$set": {"exShowroom": dec_list, "lastUpdated": now_iso()}})
+        await write_audit(None, "turbo-dec-list", "lead", leadId=lid,
+                          old={"exShowroom": current}, new={"exShowroom": dec_list})
+        await recompute_lead(lid)
+        after = await db.leads.find_one({"leadId": lid}) or {}
+        # Guard: agreed Cx Demand must survive the list move.
+        if lead.get("useDealPrice") and cx_before > 0:
+            cx_after = ce.num(after.get("cxDemand"))
+            if abs(cx_after - cx_before) > 0.5:
+                await db.leads.update_one(
+                    {"leadId": lid},
+                    {"$set": {"cxDemand": cx_before, "useDealPrice": True,
+                              "lastUpdated": now_iso()}})
+                await recompute_lead(lid)
+        lifted += 1
+    await db.system.update_one(
+        {"_id": "turbo_dec_list"},
+        {"$set": {"doneAt": now_iso(), "lifted": lifted}},
+        upsert=True,
+    )
+    if lifted:
+        logging.info("TURBO_DEC_LIST: applied Dec circular to %s open Turbo lead(s)", lifted)
     return lifted
 
 
