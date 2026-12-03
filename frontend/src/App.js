@@ -50,6 +50,7 @@ import Allocation from "./pages/Allocation";
 import SalesGmDashboard from "./pages/SalesGmDashboard";
 import Approvals from "./pages/Approvals";
 import MonthlyRegister from "./pages/MonthlyRegister";
+import SipBalance from "./pages/SipBalance";
 
 function homePath(auth) {
   // The OEM finance desk has exactly one page. Sending it anywhere else would
@@ -60,7 +61,7 @@ function homePath(auth) {
   return "/";
 }
 
-function Protected({ children, ownerOnly, salesOnly, moneyDesk, financeView, fieldOk, fieldOnly, accountsHome, accountsOk, oemOk, dealDesk, showroomDesk, staffDesk, gmHome, monthlyOk, oemClaimDesk, serviceDesk }) {
+function Protected({ children, ownerOnly, salesOnly, moneyDesk, financeView, fieldOk, fieldOnly, accountsHome, accountsOk, oemOk, dealDesk, showroomDesk, staffDesk, gmHome, monthlyOk, oemClaimDesk, serviceDesk, sipDesk }) {
   const auth = useAuth();
   const { user, isOwner, isSalesStaff, isField, isMoneyDesk, isAccounts, canViewFinance, isOemFinance, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canViewMonthly, canMatchOemClaims, sessionError, retrySession } = auth;
   const loc = useLocation();
@@ -82,6 +83,7 @@ function Protected({ children, ownerOnly, salesOnly, moneyDesk, financeView, fie
   // redirect here and a 403 on the API — the browser is not the enforcement.
   if (isOemFinance && !oemOk) return <Navigate to="/oem-finance" replace />;
   if (ownerOnly && !isOwner) return <Navigate to={homePath(auth)} replace />;
+  if (sipDesk && !isOwner && !isAccounts) return <Navigate to={homePath(auth)} replace />;
   if (dealDesk && !canEditCommercials) return <Navigate to={homePath(auth)} replace />;
   if (showroomDesk && !canManageShowroom) return <Navigate to={homePath(auth)} replace />;
   if (serviceDesk && !isOwner && !(user?.serviceAccess?.areas || []).length) return <Navigate to={homePath(auth)} replace />;
@@ -141,6 +143,7 @@ function AppRoutes() {
       gmHome={opts.gmHome}
       monthlyOk={opts.monthlyOk}
       oemClaimDesk={opts.oemClaimDesk}
+      sipDesk={opts.sipDesk}
     >
       {el}
     </Protected>
@@ -167,6 +170,7 @@ function AppRoutes() {
       {/* Owner too, so you can see exactly what the OEM sees before issuing a login. */}
       <Route path="/oem-finance" element={P(<OemFinance />, { oemOk: true })} />
       <Route path="/allocation" element={P(<Allocation />, { showroomDesk: true })} />
+      <Route path="/sip" element={P(<SipBalance />, { sipDesk: true })} />
       <Route path="/payments" element={P(<Payments />, { moneyDesk: true })} />
       <Route path="/finance" element={P(<Finance />, { financeView: true })} />
       <Route path="/insurance" element={P(<Insurance />, { moneyDesk: true })} />
