@@ -104,6 +104,13 @@ async def test_december_booking_takes_dec_list(client, monkeypatch):
 @pytest.mark.asyncio
 async def test_november_booking_keeps_sept_list_after_dec_change(client, monkeypatch):
     monkeypatch.setattr(server, "today", lambda: "2026-12-02")
+    # A prior Coulson sync in the same process can leave oemSyncedAt on Maxx (PV).
+    # Unsynced catalog must take the Sept +₹15k overlay for a November booking.
+    await server.db.price_master.update_many(
+        {"model": {"$regex": "^Turbo Max$", "$options": "i"},
+         "variant": {"$regex": r"^Maxx \(PV\)$", "$options": "i"}},
+        {"$set": {"exShowroom": OEM_MAXX_PV}, "$unset": {"oemSyncedAt": ""}},
+    )
     lid = await _lead(client, "Nov Turbo", "9535020002")
     r = await client.post(f"/api/leads/{lid}/convert-booking", json={
         "bookingDate": "2026-11-15", "bookingAmount": 0})

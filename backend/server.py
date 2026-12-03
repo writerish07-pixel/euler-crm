@@ -8222,8 +8222,27 @@ def _stored_ex_matches_row(stored, row, as_of=None):
     return False
 
 
+def _turbo_series_key(model, variant=""):
+    """Maxx / City / FastCharge series for wrong-body Ex repair (not Tipper)."""
+    label = _turbo_variant_label(model, variant) or str(variant or "").strip()
+    low = label.lower()
+    if "tipper" in low:
+        return ""
+    if low.startswith("maxx"):
+        return "maxx"
+    if low.startswith("city plus") or low.startswith("city"):
+        return "city"
+    if low.startswith("fastcharge") or low.startswith("fast charge"):
+        return "fastcharge"
+    return ""
+
+
 async def _stored_ex_is_another_variant(stored, model, variant, as_of=None):
-    """True when this ex-showroom is the list price of a different vehicle."""
+    """True when this ex-showroom is the list price of a different vehicle.
+
+    For Turbo, only body swaps inside the same series count (Maxx FB↔PV↔DV).
+    A typed deal Ex that collides with a Tipper list must not rewrite Maxx PV.
+    """
     stored = ce.num(stored)
     if stored <= 0:
         return False
@@ -8231,6 +8250,7 @@ async def _stored_ex_is_another_variant(stored, model, variant, as_of=None):
     active = [r for r in rows if str(r.get("status") or "active").lower() == "active"] or rows
     want_model = str(model or "").strip().lower()
     want_variant = str(variant or "").strip().lower()
+    want_series = _turbo_series_key(model, variant) if _is_turbo_vehicle(model, variant) else ""
     for row in active:
         same = (
             str(row.get("model") or "").strip().lower() == want_model
@@ -8238,6 +8258,10 @@ async def _stored_ex_is_another_variant(stored, model, variant, as_of=None):
         )
         if same:
             continue
+        if want_series:
+            other_series = _turbo_series_key(row.get("model"), row.get("variant"))
+            if other_series != want_series:
+                continue
         if _stored_ex_matches_row(stored, row, as_of):
             return True
     return False
