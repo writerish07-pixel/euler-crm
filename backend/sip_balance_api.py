@@ -19,7 +19,8 @@ import sip_balance as sip
 
 logger = logging.getLogger("euler.sip")
 
-SIP_ROLES = ("owner", "accounts")
+# Owner = full desk. sip_accounts = outside-org cash log only (not Euler CRM Accounts).
+SIP_ROLES = ("owner", "sip_accounts")
 
 # Late-bound so tests can monkeypatch server.db + sip_balance_api._DB together.
 _DB = None
@@ -88,7 +89,11 @@ def register(api, public, db, current_user):
 
     async def sip_user(user=Depends(current_user)):
         if user.get("role") not in SIP_ROLES:
-            raise HTTPException(403, "SIP Balance is for Owner and Accounts only.")
+            raise HTTPException(
+                403,
+                "SIP Balance is for Owner and SIP Accounts only "
+                "(Euler CRM Accounts cannot open this desk).",
+            )
         return user
 
     def _owner(user):

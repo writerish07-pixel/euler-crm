@@ -50,8 +50,6 @@ const NAV = [
     { to: "/insurance", label: "Insurance Payouts", icon: ShieldCheck, moneyDesk: true },
     { to: "/insurance-agents", label: "Insurance Agents", icon: Handshake, ownerOnly: true },
     { to: "/insurance-report", label: "Payout Report", icon: TrendingUp, ownerOnly: true },
-    // Accounts-only entry (Owner uses Switch). Own Mongo collections — not CRM money.
-    { to: "/sip", label: "SIP cash log", icon: PiggyBank, sipDesk: true, accountsSip: true },
   ]},
   { section: "Fulfilment", items: [
     { to: "/deliveries", label: "Delivery Tracker", icon: Truck },
@@ -94,6 +92,7 @@ const NAV = [
 const SIP_NAV = [
   { section: "Family SIP", items: [
     { to: "/sip", label: "SIP Balance", icon: PiggyBank, sipDesk: true, end: true },
+    { to: "/settings", label: "My Password", icon: SettingsIcon },
   ]},
 ];
 
@@ -107,13 +106,13 @@ const OEM_NAV = [
   ]},
 ];
 
-function Sidebar({ isOwner, isAccounts, isSalesStaff, isField, isMoneyDesk, canViewFinance, isOemFinance, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canApproveLeads, isExecutive, isTl, isTeamLead, canViewMonthly, canMatchOemClaims, serviceAreas, pendingApprovals, open, onNavigate, onClose, sipMode }) {
+function Sidebar({ isOwner, isAccounts, isSipAccounts, isSalesStaff, isField, isMoneyDesk, canViewFinance, isOemFinance, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canApproveLeads, isExecutive, isTl, isTeamLead, canViewMonthly, canMatchOemClaims, serviceAreas, pendingApprovals, open, onNavigate, onClose, sipMode }) {
   const claimsDesk = useClaimsDeskMode();
-  const deskLabel = sipMode ? "Family SIP Balance"
+  const deskLabel = sipMode || isSipAccounts ? "Family SIP Balance"
     : isOemFinance ? "OEM finance desk"
     : isAccounts ? "Accounts desk" : isField ? "Field desk" : isSalesGm ? "Sales GM desk"
       : isTl ? "Showroom Admin desk" : isTeamLead ? "Team Leader desk" : "EV Dealership";
-  const nav = sipMode ? SIP_NAV : (isOemFinance ? OEM_NAV : NAV);
+  const nav = (sipMode || isSipAccounts) ? SIP_NAV : (isOemFinance ? OEM_NAV : NAV);
   return (
     <aside
       data-testid="app-sidebar"
@@ -126,7 +125,7 @@ function Sidebar({ isOwner, isAccounts, isSalesStaff, isField, isMoneyDesk, canV
       <div className="h-16 flex items-center gap-2.5 px-5 border-b border-line shrink-0">
         <div className="h-9 w-9 rounded-lg bg-cobalt flex items-center justify-center"><Zap size={20} className="text-white" fill="white" /></div>
         <div className="min-w-0 flex-1">
-          <div className="font-heading font-extrabold text-ink leading-none tracking-tight">{sipMode ? "SIP Balance" : "Euler CRM"}</div>
+          <div className="font-heading font-extrabold text-ink leading-none tracking-tight">{(sipMode || isSipAccounts) ? "SIP Balance" : "Euler CRM"}</div>
           <div className="text-[10px] uppercase tracking-widest text-ink-faint mt-0.5">{deskLabel}</div>
         </div>
         <button
@@ -144,7 +143,7 @@ function Sidebar({ isOwner, isAccounts, isSalesStaff, isField, isMoneyDesk, canV
           if (group.ownerOnly && !isOwner) return null;
           if (group.pipeline && !isSalesStaff && !isField && !isAccounts) return null;
           const items = claimsNavItems(group.items, claimsDesk).filter((i) => keepNavItem(i, {
-            isOwner, isAccounts, isSalesStaff, isField, isMoneyDesk,
+            isOwner, isAccounts, isSipAccounts, isSalesStaff, isField, isMoneyDesk,
             canViewFinance, canEditCommercials, canManageShowroom, canManageStaff,
             isSalesGm, canApproveLeads, isExecutive, isTeamLead, canViewMonthly,
             canMatchOemClaims, serviceAreas,
@@ -354,10 +353,11 @@ const ROLE_LABEL = {
   asm: "ASM",
   rm: "RM",
   oem_finance: "OEM Finance",
+  sip_accounts: "SIP Accounts",
 };
 
 function Topbar({ onMenuOpen, sipMode }) {
-  const { user, logout, canExport, isOwner } = useAuth();
+  const { user, logout, canExport, isOwner, isSipAccounts } = useAuth();
   const location = useLocation();
   const [menu, setMenu] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -398,7 +398,7 @@ function Topbar({ onMenuOpen, sipMode }) {
         <GlobalLeadSearch />
       )}
       <div className="ml-auto flex items-center gap-1.5 sm:gap-3 shrink-0">
-        {isOwner ? (
+        {isOwner && !isSipAccounts ? (
           <SipDeskSwitch className="hidden sm:inline text-xs font-semibold text-cobalt hover:underline" />
         ) : null}
         {canExport && !sipMode && (
@@ -444,17 +444,19 @@ function Topbar({ onMenuOpen, sipMode }) {
 }
 
 export default function Layout({ children }) {
-  const { user, isOwner, isAccounts, isSalesStaff, isField, isMoneyDesk, canViewFinance, isOemFinance, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canApproveLeads, isExecutive, isTl, isTeamLead, canViewMonthly, canMatchOemClaims, sessionError, retrySession } = useAuth();
+  const { user, isOwner, isAccounts, isSipAccounts, isSalesStaff, isField, isMoneyDesk, canViewFinance, isOemFinance, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canApproveLeads, isExecutive, isTl, isTeamLead, canViewMonthly, canMatchOemClaims, sessionError, retrySession } = useAuth();
   const [navOpen, setNavOpen] = useState(false);
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const location = useLocation();
-  // Owner Switch desk: on /sip the shell hides CRM nav. Accounts keep CRM nav + SIP cash log.
-  const sipMode = isOwner && location.pathname.startsWith("/sip");
+  // Owner Switch desk: on /sip the shell hides CRM nav.
+  // Outside sip_accounts always stays on the SIP shell (never Euler CRM desks).
+  const sipMode = isSipAccounts || (isOwner && location.pathname.startsWith("/sip"));
 
   useEffect(() => {
+    if (isSipAccounts) return undefined;
     if (location.pathname.startsWith("/sip") && isOwner) writeSipDeskMode("sip");
     else if (isOwner && !location.pathname.startsWith("/sip")) writeSipDeskMode("euler");
-  }, [location.pathname, isOwner]);
+  }, [location.pathname, isOwner, isSipAccounts]);
 
   useEffect(() => {
     if (!canApproveLeads && !isExecutive && !isTeamLead) return undefined;
@@ -494,6 +496,7 @@ export default function Layout({ children }) {
       <Sidebar
         isOwner={isOwner}
         isAccounts={isAccounts}
+        isSipAccounts={isSipAccounts}
         isSalesStaff={isSalesStaff}
         isField={isField}
         isMoneyDesk={isMoneyDesk}

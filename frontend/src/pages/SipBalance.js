@@ -28,7 +28,7 @@ const fmtDate = (iso) => {
 };
 
 export default function SipBalance() {
-  const { isOwner, isAccounts } = useAuth();
+  const { isOwner, isSipAccounts } = useAuth();
   const [tab, setTab] = useState("home");
   const [board, setBoard] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -148,11 +148,11 @@ export default function SipBalance() {
   return (
     <div data-testid="sip-balance-desk">
       <PageHeader
-        title={isAccounts && !isOwner ? "SIP cash log" : "Family SIP Balance"}
+        title={isSipAccounts && !isOwner ? "SIP cash log" : "Family SIP Balance"}
         subtitle={
           isOwner
             ? "Bank balance vs monthly SIP (6th) · WhatsApp only when a member is low · not linked to Euler CRM leads"
-            : "Log each member bank’s closing balance and deposits (date only). Owner manages members & alerts."
+            : "Outside-org cash log · Log balance & deposits (date only). Not the Euler CRM Accounts desk."
         }
         actions={(
           <div className="flex flex-wrap gap-2">
