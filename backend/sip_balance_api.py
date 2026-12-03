@@ -362,13 +362,33 @@ def register(api, public, db, current_user):
                 skipped.append({"memberId": m["memberId"], "reason": "already-sent"})
                 continue
             text = sip.alert_message(m, runway)
+            vars_ = sip.alert_template_vars(m, runway)
+            wa_cfg = await wa.get_config()
+            tid = (wa_cfg.get("templates") or {}).get("sipLow") or wa.DEFAULT_TEMPLATES.get("sipLow") or "sip_balance_alert"
             results = []
             for phone in phones:
                 try:
-                    res = await wa.send_session_text(phone, text, name=m.get("name") or "SIP")
+                    # Prefer approved Utility template (works outside 24h session).
+                    res = await wa.send_template(
+                        phone, tid, vars_, name=m.get("name") or "SIP",
+                    )
+                    if not res.get("ok"):
+                        res = await wa.send_session_text(
+                            phone, text, name=m.get("name") or "SIP",
+                        )
                 except Exception as exc:  # noqa: BLE001 — never break the loop
-                    res = {"ok": False, "error": str(exc)}
-                results.append({"phone": phone, **(res if isinstance(res, dict) else {"ok": False})})
+                    try:
+                        res = await wa.send_session_text(
+                            phone, text, name=m.get("name") or "SIP",
+                        )
+                        res = {**(res if isinstance(res, dict) else {}), "fallback": True, "templateError": str(exc)}
+                    except Exception as exc2:  # noqa: BLE001
+                        res = {"ok": False, "error": str(exc2), "templateError": str(exc)}
+                results.append({
+                    "phone": phone,
+                    "templateId": tid,
+                    **(res if isinstance(res, dict) else {"ok": False}),
+                })
             log = {
                 "alertId": f"SA{uuid.uuid4().hex[:10].upper()}",
                 "dedupeKey": dedupe,
@@ -379,6 +399,8 @@ def register(api, public, db, current_user):
                 "alertOn": runway.get("alertOn"),
                 "phones": phones,
                 "text": text,
+                "templateId": tid,
+                "templateVariables": vars_,
                 "results": results,
                 "status": "sent" if any(r.get("ok") for r in results) else "failed",
                 "createdAt": _utc_now(),

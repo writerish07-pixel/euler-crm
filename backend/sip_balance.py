@@ -118,21 +118,51 @@ def compute_runway(
     }
 
 
+def _inr_plain(n) -> str:
+    """Indian grouping, no decimals — Meta template variables must be single-line."""
+    try:
+        return f"{int(round(float(n or 0))):,}"
+    except (TypeError, ValueError):
+        return "0"
+
+
+def alert_template_vars(member: dict, runway: dict) -> list[str]:
+    """Variables for Meta template `sip_balance_alert` ({{1}}…{{8}})."""
+    name = (member.get("name") or "Member").strip() or "Member"
+    bank = (member.get("bank") or "Bank").strip() or "Bank"
+    last4 = str(member.get("accountLast4") or member.get("last4") or "----")[-4:]
+    bal = money(member.get("balance"))
+    sip_amt = money(member.get("sipAmount"))
+    months = int(runway.get("monthsCovered") or 0)
+    short = str(runway.get("firstShortDebit") or "upcoming debit")
+    need = max(0.0, sip_amt - money(runway.get("remainder")))
+    return [
+        name.replace("\n", " ").strip(),
+        bank.replace("\n", " ").strip(),
+        last4,
+        _inr_plain(bal),
+        str(months),
+        _inr_plain(sip_amt),
+        short,
+        _inr_plain(need),
+    ]
+
+
 def alert_message(member: dict, runway: dict) -> str:
     name = (member.get("name") or "Member").strip()
     bank = (member.get("bank") or "Bank").strip()
     last4 = str(member.get("accountLast4") or member.get("last4") or "----")[-4:]
     bal = money(member.get("balance"))
-    sip = money(member.get("sipAmount"))
+    sip_amt = money(member.get("sipAmount"))
     short = runway.get("firstShortDebit") or "upcoming debit"
-    need = max(0.0, sip - money(runway.get("remainder")))
+    need = max(0.0, sip_amt - money(runway.get("remainder")))
     months = int(runway.get("monthsCovered") or 0)
     debit_day = int(runway.get("debitDay") or DEBIT_DAY)
     return (
         f"SIP Balance alert\n"
         f"Member: {name}\n"
         f"Bank: {bank} ···{last4}\n"
-        f"Balance: ₹{bal:,.0f} (covers {months} month/s @ ₹{sip:,.0f})\n"
+        f"Balance: ₹{bal:,.0f} (covers {months} month/s @ ₹{sip_amt:,.0f})\n"
         f"SIP debit day: {debit_day}th\n"
         f"Short on: {short}\n"
         f"Please deposit at least ₹{need:,.0f} before then so {name}'s SIP does not fail."

@@ -141,6 +141,11 @@ def test_alert_message_names_member():
     text = sip.alert_message(m, r)
     assert "Member: Amit" in text
     assert "HDFC" in text
+    vars_ = sip.alert_template_vars(m, r)
+    assert len(vars_) == 8
+    assert vars_[0] == "Amit"
+    assert vars_[2] == "4821"
+    assert "\n" not in "".join(vars_)
 
 
 @pytest.mark.asyncio

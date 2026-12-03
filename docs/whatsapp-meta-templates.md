@@ -502,7 +502,43 @@ Renew or raise a new Trade Advance.
 
 ---
 
-## Template L — `lead_model_interest` (MARKETING)
+## L. `sip_balance_alert` (Family SIP Balance)
+
+| Field | Value |
+|---|---|
+| Category | **Utility** |
+| Language | English (`en`) |
+| Name | `sip_balance_alert` |
+| Sent | Owner’s SIP notify numbers only, **10 days before** a member’s first unpayable 6th debit. **No send when balance is OK.** Message **names the member**. |
+
+**Body** (submit exactly)
+```
+SIP Balance alert for member {{1}}.
+
+{{2}} account ending {{3}} has balance Rs {{4}}, which covers {{5}} month(s) at Rs {{6}}. Next short SIP debit is {{7}}.
+
+Please deposit at least Rs {{8}} before then so this SIP does not fail.
+```
+
+| Variable | Meaning | Sample for Meta |
+|---|---|---|
+| {{1}} | Member name | Amit |
+| {{2}} | Bank name | HDFC |
+| {{3}} | Account last 4 | 4821 |
+| {{4}} | Closing balance | 1,500 |
+| {{5}} | Months covered (`floor(balance / SIP)`) | 0 |
+| {{6}} | Monthly SIP amount | 2,000 |
+| {{7}} | First short debit date (YYYY-MM-DD) | 2026-12-06 |
+| {{8}} | Minimum deposit needed | 500 |
+
+> Staff/internal alert (like Trade Advance). Not a customer Marketing template.  
+> Variables must stay single-line (no newlines). Body must not start or end with a variable.
+
+After Meta marks it **Active**, map it in BotSpace / Euler WhatsApp settings as template key **`sipLow`** → `sip_balance_alert` (default in app).
+
+---
+
+## Template M — `lead_model_interest` (MARKETING)
 
 **This is the only Marketing-category template in the app.** Everything above is
 Utility. That difference matters more than it looks:

@@ -41,6 +41,8 @@ DEFAULT_TEMPLATES = {
     "taDaily": "ta_daily_statement",
     "taDay25": "ta_day25_clear",
     "taLow": "ta_low_balance",
+    # Family SIP Balance — outside-org notify numbers, member named in body.
+    "sipLow": "sip_balance_alert",
     # MARKETING category, unlike everything above it. Asks a lead with no model
     # recorded which vehicle they are interested in.
     "modelAsk": "lead_model_interest",
@@ -66,6 +68,7 @@ TEMPLATE_ALIASES = {
     "taDaily": ["ta_daily_statement"],
     "taDay25": ["ta_day25_clear"],
     "taLow": ["ta_low_balance"],
+    "sipLow": ["sip_balance_alert"],
 }
 
 # Messages sent to our own people, not to customers. They carry no leadId, so
