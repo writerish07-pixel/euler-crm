@@ -31,6 +31,7 @@ const ITEMS = [
   { to: "/inventory" },
   { to: "/deliveries" },
   { to: "/settings" },
+  { to: "/sip", sipDesk: true, accountsSip: true },
   { to: "/bookings" },
   { to: "/approvals", salesOnly: true, approvals: true },
   { to: "/whatsapp", salesOnly: true },
@@ -44,6 +45,7 @@ test("accounts desk keeps dashboard, money pages and both lead registers", () =>
   for (const to of [
     "/accounts", "/payments", "/finance", "/insurance", "/claims", "/oem-claims",
     "/leads", "/followup-leads", "/monthly", "/inventory", "/deliveries", "/settings",
+    "/sip",
   ]) {
     expect(ACCOUNTS_NAV_PATHS.has(to)).toBe(true);
     expect(kept).toContain(to);

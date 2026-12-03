@@ -6,7 +6,7 @@ import {
   Coins, Activity, Search, Zap, Settings as SettingsIcon, LogOut, Download, TrendingUp,
   BarChart3, ShieldAlert, PieChart, ScrollText, Calculator, Map, Menu, X, Handshake, UserCog,
   MessageCircle, SlidersHorizontal, Ban, Landmark as LandmarkIcon, UserCheck, Warehouse, Bell,
-  FileCheck, Scale, CalendarDays, PhoneCall, Wrench,
+  FileCheck, Scale, CalendarDays, PhoneCall, Wrench, PiggyBank,
 } from "lucide-react";
 import { cx, Button } from "./ui";
 import { useAuth } from "../context/AuthContext";
@@ -19,6 +19,8 @@ import { openLeadPath } from "../lib/leadPaths";
 import { keepNavItem } from "../lib/accountsNav";
 import { claimsNavItems, useClaimsDeskMode } from "../lib/claimsDeskMode";
 import ClaimsDeskSwitch from "./ClaimsDeskSwitch";
+import SipDeskSwitch from "./SipDeskSwitch";
+import { writeSipDeskMode } from "../lib/sipDeskMode";
 
 const NAV = [
   { section: "Overview", items: [
@@ -48,6 +50,8 @@ const NAV = [
     { to: "/insurance", label: "Insurance Payouts", icon: ShieldCheck, moneyDesk: true },
     { to: "/insurance-agents", label: "Insurance Agents", icon: Handshake, ownerOnly: true },
     { to: "/insurance-report", label: "Payout Report", icon: TrendingUp, ownerOnly: true },
+    // Accounts-only entry (Owner uses Switch). Own Mongo collections — not CRM money.
+    { to: "/sip", label: "SIP cash log", icon: PiggyBank, sipDesk: true, accountsSip: true },
   ]},
   { section: "Fulfilment", items: [
     { to: "/deliveries", label: "Delivery Tracker", icon: Truck },
@@ -87,6 +91,12 @@ const NAV = [
   ]},
 ];
 
+const SIP_NAV = [
+  { section: "Family SIP", items: [
+    { to: "/sip", label: "SIP Balance", icon: PiggyBank, sipDesk: true, end: true },
+  ]},
+];
+
 // The OEM's finance desk is an OUTSIDE party. Rather than filtering the normal
 // nav — which shows anything not explicitly flagged, so a new unflagged page
 // would appear for them — they get their own short list.
@@ -97,12 +107,13 @@ const OEM_NAV = [
   ]},
 ];
 
-function Sidebar({ isOwner, isAccounts, isSalesStaff, isField, isMoneyDesk, canViewFinance, isOemFinance, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canApproveLeads, isExecutive, isTl, isTeamLead, canViewMonthly, canMatchOemClaims, serviceAreas, pendingApprovals, open, onNavigate, onClose }) {
+function Sidebar({ isOwner, isAccounts, isSalesStaff, isField, isMoneyDesk, canViewFinance, isOemFinance, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canApproveLeads, isExecutive, isTl, isTeamLead, canViewMonthly, canMatchOemClaims, serviceAreas, pendingApprovals, open, onNavigate, onClose, sipMode }) {
   const claimsDesk = useClaimsDeskMode();
-  const deskLabel = isOemFinance ? "OEM finance desk"
+  const deskLabel = sipMode ? "Family SIP Balance"
+    : isOemFinance ? "OEM finance desk"
     : isAccounts ? "Accounts desk" : isField ? "Field desk" : isSalesGm ? "Sales GM desk"
       : isTl ? "Showroom Admin desk" : isTeamLead ? "Team Leader desk" : "EV Dealership";
-  const nav = isOemFinance ? OEM_NAV : NAV;
+  const nav = sipMode ? SIP_NAV : (isOemFinance ? OEM_NAV : NAV);
   return (
     <aside
       data-testid="app-sidebar"
@@ -115,7 +126,7 @@ function Sidebar({ isOwner, isAccounts, isSalesStaff, isField, isMoneyDesk, canV
       <div className="h-16 flex items-center gap-2.5 px-5 border-b border-line shrink-0">
         <div className="h-9 w-9 rounded-lg bg-cobalt flex items-center justify-center"><Zap size={20} className="text-white" fill="white" /></div>
         <div className="min-w-0 flex-1">
-          <div className="font-heading font-extrabold text-ink leading-none tracking-tight">Euler CRM</div>
+          <div className="font-heading font-extrabold text-ink leading-none tracking-tight">{sipMode ? "SIP Balance" : "Euler CRM"}</div>
           <div className="text-[10px] uppercase tracking-widest text-ink-faint mt-0.5">{deskLabel}</div>
         </div>
         <button
@@ -158,6 +169,16 @@ function Sidebar({ isOwner, isAccounts, isSalesStaff, isField, isMoneyDesk, canV
                 {group.section === "OEM & Commercial" && items.some((i) => i.to === "/claims") ? (
                   <div className="px-3 pt-1">
                     <ClaimsDeskSwitch className="text-xs font-medium text-ink-faint hover:text-ink" />
+                  </div>
+                ) : null}
+                {isOwner && group.section === "Overview" && !sipMode ? (
+                  <div className="px-3 pt-2">
+                    <SipDeskSwitch className="text-xs font-medium text-ink-faint hover:text-ink" />
+                  </div>
+                ) : null}
+                {isOwner && sipMode && group.section === "Family SIP" ? (
+                  <div className="px-3 pt-2">
+                    <SipDeskSwitch className="text-xs font-medium text-ink-faint hover:text-ink" />
                   </div>
                 ) : null}
               </div>
@@ -335,8 +356,8 @@ const ROLE_LABEL = {
   oem_finance: "OEM Finance",
 };
 
-function Topbar({ onMenuOpen }) {
-  const { user, logout, canExport } = useAuth();
+function Topbar({ onMenuOpen, sipMode }) {
+  const { user, logout, canExport, isOwner } = useAuth();
   const location = useLocation();
   const [menu, setMenu] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -369,9 +390,18 @@ function Topbar({ onMenuOpen }) {
       >
         <Menu size={20} />
       </button>
-      <GlobalLeadSearch />
+      {sipMode ? (
+        <div className="text-sm font-medium text-ink-soft truncate" data-testid="sip-topbar-label">
+          Family SIP · bank runway
+        </div>
+      ) : (
+        <GlobalLeadSearch />
+      )}
       <div className="ml-auto flex items-center gap-1.5 sm:gap-3 shrink-0">
-        {canExport && (
+        {isOwner ? (
+          <SipDeskSwitch className="hidden sm:inline text-xs font-semibold text-cobalt hover:underline" />
+        ) : null}
+        {canExport && !sipMode && (
           <Button
             variant="secondary"
             data-testid="export-btn"
@@ -382,7 +412,7 @@ function Topbar({ onMenuOpen }) {
             <span className="hidden sm:inline">Export</span>
           </Button>
         )}
-        <SyncBadge />
+        {!sipMode ? <SyncBadge /> : null}
         <div className="relative" ref={menuBox}>
           <button data-testid="user-menu" type="button" aria-label="Account menu" aria-expanded={menu} onClick={() => setMenu((m) => !m)} className="h-9 w-9 rounded-full bg-ink flex items-center justify-center text-white text-sm font-bold font-heading">{initials}</button>
           {menu && (
@@ -418,6 +448,13 @@ export default function Layout({ children }) {
   const [navOpen, setNavOpen] = useState(false);
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const location = useLocation();
+  // Owner Switch desk: on /sip the shell hides CRM nav. Accounts keep CRM nav + SIP cash log.
+  const sipMode = isOwner && location.pathname.startsWith("/sip");
+
+  useEffect(() => {
+    if (location.pathname.startsWith("/sip") && isOwner) writeSipDeskMode("sip");
+    else if (isOwner && !location.pathname.startsWith("/sip")) writeSipDeskMode("euler");
+  }, [location.pathname, isOwner]);
 
   useEffect(() => {
     if (!canApproveLeads && !isExecutive && !isTeamLead) return undefined;
@@ -477,6 +514,7 @@ export default function Layout({ children }) {
         open={navOpen}
         onClose={() => setNavOpen(false)}
         onNavigate={() => setNavOpen(false)}
+        sipMode={sipMode}
       />
 
       <div className="lg:ml-64 flex flex-col h-[100dvh] min-w-0">
@@ -488,7 +526,7 @@ export default function Layout({ children }) {
             {sessionError} — Retry
           </button>
         ) : null}
-        <Topbar onMenuOpen={() => setNavOpen(true)} />
+        <Topbar onMenuOpen={() => setNavOpen(true)} sipMode={sipMode} />
         {/* NOTE: Drawers and modals portal to <body> via ui.js `Portal` so a
             transform on an ancestor cannot trap `position: fixed`. Do not add
             animate-fade-up (or any transform) on <main> — it used to pin overlays

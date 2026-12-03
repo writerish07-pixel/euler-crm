@@ -19,6 +19,8 @@ export const ACCOUNTS_NAV_PATHS = new Set([
   "/dropped-extra-support",
   "/inventory",
   "/settings",
+  // Family SIP cash log — same login, own Mongo collections (not CRM leads).
+  "/sip",
 ]);
 
 export function keepNavItem(i, flags = {}) {
@@ -32,6 +34,8 @@ export function keepNavItem(i, flags = {}) {
     if (!(i.serviceDesk && (serviceAreas || []).length)) return false;
   }
   if (i.ownerOnly && !isOwner) return false;
+  if (i.sipDesk && !isOwner && !isAccounts) return false;
+  if (i.accountsSip && !isAccounts) return false;
   if (i.salesOnly && !isSalesStaff) return false;
   if (i.moneyDesk && !isMoneyDesk) return false;
   if (i.oemClaimDesk && !canMatchOemClaims) return false;

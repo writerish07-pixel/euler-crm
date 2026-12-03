@@ -48,6 +48,7 @@ import deal_sheet_pdf
 import team_scope
 import inventory_check
 import workshop_api
+import sip_balance_api
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -22574,6 +22575,12 @@ async def startup():
             asyncio.create_task(exo.scheduler_loop())
     except Exception:
         logging.exception("EXOTEL_SCHEDULER_START_ERROR")
+    try:
+        if not _is_test_env():
+            # Family SIP alerts — own loop, no CRM lead/WhatsApp campaign coupling.
+            asyncio.create_task(sip_balance_api.register.scheduler_loop())
+    except Exception:
+        logging.exception("SIP_ALERT_SCHEDULER_START_ERROR")
 
 
 def _dedupe_finance_receipts(receipts):
@@ -22796,6 +22803,9 @@ async def shutdown():
 
 # Workshop Desk uses the same /api router and the same Mongo database.
 workshop_api.register(api, db, current_user)
+
+# Family SIP Balance — same Mongo, own collections only (no CRM lead/deal coupling).
+sip_balance_api.register(api, public, db, current_user)
 
 # Routers included LAST so every @api route above is registered
 app.include_router(auth_router)
