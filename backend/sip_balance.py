@@ -5,6 +5,7 @@ WhatsApp fires only when a member cannot cover a future debit, 10 days prior.
 """
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
@@ -126,19 +127,28 @@ def _inr_plain(n) -> str:
         return "0"
 
 
+def _one_line(v) -> str:
+    """Meta rejects a template variable with newline, tab, CR, or 4+ spaces."""
+    return re.sub(r"\s+", " ", str(v if v is not None else "")).strip() or "-"
+
+
 def alert_template_vars(member: dict, runway: dict) -> list[str]:
     """Variables for Meta template `sip_balance_alert` ({{1}}…{{8}})."""
-    name = (member.get("name") or "Member").strip() or "Member"
-    bank = (member.get("bank") or "Bank").strip() or "Bank"
+    name = _one_line(member.get("name") or "Member")
+    if name == "-":
+        name = "Member"
+    bank = _one_line(member.get("bank") or "Bank")
+    if bank == "-":
+        bank = "Bank"
     last4 = str(member.get("accountLast4") or member.get("last4") or "----")[-4:]
     bal = money(member.get("balance"))
     sip_amt = money(member.get("sipAmount"))
     months = int(runway.get("monthsCovered") or 0)
-    short = str(runway.get("firstShortDebit") or "upcoming debit")
+    short = _one_line(runway.get("firstShortDebit") or "upcoming debit")
     need = max(0.0, sip_amt - money(runway.get("remainder")))
     return [
-        name.replace("\n", " ").strip(),
-        bank.replace("\n", " ").strip(),
+        name,
+        bank,
         last4,
         _inr_plain(bal),
         str(months),

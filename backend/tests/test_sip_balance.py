@@ -148,6 +148,19 @@ def test_alert_message_names_member():
     assert "\n" not in "".join(vars_)
 
 
+def test_alert_template_vars_strip_crlf():
+    m = {
+        "name": "Amit\r\nSharma", "bank": "HDFC\rBank", "accountLast4": "4821",
+        "balance": 1500, "sipAmount": 2000,
+    }
+    r = sip.compute_runway(1500, 2000, today="2026-11-26")
+    vars_ = sip.alert_template_vars(m, r)
+    assert vars_[0] == "Amit Sharma"
+    assert vars_[1] == "HDFC Bank"
+    joined = "".join(vars_)
+    assert "\n" not in joined and "\r" not in joined
+
+
 @pytest.mark.asyncio
 async def test_owner_member_balance_deposit_date_only(client):
     r = await client.post("/api/sip/members", json={
