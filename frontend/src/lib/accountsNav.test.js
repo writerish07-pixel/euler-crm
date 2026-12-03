@@ -31,7 +31,7 @@ const ITEMS = [
   { to: "/inventory" },
   { to: "/deliveries" },
   { to: "/settings" },
-  { to: "/sip", sipDesk: true, accountsSip: true },
+  { to: "/sip", sipDesk: true },
   { to: "/bookings" },
   { to: "/approvals", salesOnly: true, approvals: true },
   { to: "/whatsapp", salesOnly: true },
@@ -45,7 +45,6 @@ test("accounts desk keeps dashboard, money pages and both lead registers", () =>
   for (const to of [
     "/accounts", "/payments", "/finance", "/insurance", "/claims", "/oem-claims",
     "/leads", "/followup-leads", "/monthly", "/inventory", "/deliveries", "/settings",
-    "/sip",
   ]) {
     expect(ACCOUNTS_NAV_PATHS.has(to)).toBe(true);
     expect(kept).toContain(to);
@@ -60,4 +59,14 @@ test("accounts desk does not keep bookings, approvals or WhatsApp", () => {
   expect(kept).not.toContain("/");
   expect(kept).not.toContain("/staff");
   expect(kept).not.toContain("/service");
+  // SIP cash log is a different outside-org login — not Euler Accounts.
+  expect(kept).not.toContain("/sip");
+});
+
+test("sip_accounts keeps only the SIP desk item", () => {
+  const flags = { ...ACCOUNTS_FLAGS, isAccounts: false, isMoneyDesk: false, isSipAccounts: true };
+  const kept = ITEMS.filter((i) => keepNavItem(i, flags)).map((i) => i.to);
+  expect(kept).toContain("/sip");
+  expect(kept).not.toContain("/accounts");
+  expect(kept).not.toContain("/payments");
 });

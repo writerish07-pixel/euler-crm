@@ -133,6 +133,8 @@ export function AuthProvider({ children }) {
       // The OEM's finance desk — an OUTSIDE party. One read-only report and
       // nothing else; the API denies every other route to this role.
       isOemFinance: role === "oem_finance",
+      // Family SIP cash log — another organisation. Not Euler CRM Accounts.
+      isSipAccounts: role === "sip_accounts",
       isTl: role === "tl",
       isShowroomAdmin: role === "tl",
       isTeamLead: role === "team_lead",

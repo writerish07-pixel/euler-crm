@@ -56,6 +56,7 @@ function homePath(auth) {
   // The OEM finance desk has exactly one page. Sending it anywhere else would
   // bounce off the API's 403 and look like a broken app.
   if (auth.isOemFinance) return "/oem-finance";
+  if (auth.isSipAccounts) return "/sip";
   if (auth.isAccounts) return "/accounts";
   if (auth.isField) return "/field";
   return "/";
@@ -63,7 +64,7 @@ function homePath(auth) {
 
 function Protected({ children, ownerOnly, salesOnly, moneyDesk, financeView, fieldOk, fieldOnly, accountsHome, accountsOk, oemOk, dealDesk, showroomDesk, staffDesk, gmHome, monthlyOk, oemClaimDesk, serviceDesk, sipDesk }) {
   const auth = useAuth();
-  const { user, isOwner, isSalesStaff, isField, isMoneyDesk, isAccounts, canViewFinance, isOemFinance, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canViewMonthly, canMatchOemClaims, sessionError, retrySession } = auth;
+  const { user, isOwner, isSalesStaff, isField, isMoneyDesk, isAccounts, isSipAccounts, canViewFinance, isOemFinance, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canViewMonthly, canMatchOemClaims, sessionError, retrySession } = auth;
   const loc = useLocation();
   if (user === undefined) {
     return (
@@ -82,8 +83,12 @@ function Protected({ children, ownerOnly, salesOnly, moneyDesk, financeView, fie
   // An outside role reaches only the pages that name it. Everything else is a
   // redirect here and a 403 on the API — the browser is not the enforcement.
   if (isOemFinance && !oemOk) return <Navigate to="/oem-finance" replace />;
+  // Outside SIP login: cash log + password only — never Euler CRM desks.
+  if (isSipAccounts && !sipDesk && loc.pathname !== "/settings") {
+    return <Navigate to="/sip" replace />;
+  }
   if (ownerOnly && !isOwner) return <Navigate to={homePath(auth)} replace />;
-  if (sipDesk && !isOwner && !isAccounts) return <Navigate to={homePath(auth)} replace />;
+  if (sipDesk && !isOwner && !isSipAccounts) return <Navigate to={homePath(auth)} replace />;
   if (dealDesk && !canEditCommercials) return <Navigate to={homePath(auth)} replace />;
   if (showroomDesk && !canManageShowroom) return <Navigate to={homePath(auth)} replace />;
   if (serviceDesk && !isOwner && !(user?.serviceAccess?.areas || []).length) return <Navigate to={homePath(auth)} replace />;
@@ -104,8 +109,9 @@ function Protected({ children, ownerOnly, salesOnly, moneyDesk, financeView, fie
 }
 
 function HomeRedirect() {
-  const { isAccounts, isField, isExecutive, isOemFinance, isSalesGm, isTl, isTeamLead } = useAuth();
+  const { isAccounts, isField, isExecutive, isOemFinance, isSipAccounts, isSalesGm, isTl, isTeamLead } = useAuth();
   if (isOemFinance) return <Navigate to="/oem-finance" replace />;
+  if (isSipAccounts) return <Navigate to="/sip" replace />;
   if (isAccounts) return <Navigate to="/accounts" replace />;
   if (isField) return <Navigate to="/field" replace />;
   if (isSalesGm) return <SalesGmDashboard />;
