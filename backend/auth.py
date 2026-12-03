@@ -21,6 +21,8 @@ bearer = HTTPBearer(auto_error=False)
 # Dealership staff + company field managers + money desk + the OEM's finance desk
 ALLOWED_ROLES = (
     "owner", "sales_gm", "tl", "team_lead", "executive", "accounts", "asm", "rm", "oem_finance",
+    # Outside org — Family SIP cash log only. Not Euler CRM Accounts.
+    "sip_accounts",
 )
 # `tl` is Showroom Admin — the old full-desk Team Leader (whole showroom).
 # `team_lead` is a working TL: same sidebar as an executive, deal steps on the
@@ -75,7 +77,7 @@ def can_view_inventory_ledger(user) -> bool:
 # included. These roles are therefore denied EVERY authenticated route except the
 # handful named below, which means a route added later is closed to them by
 # default instead of silently exposed.
-EXTERNAL_ROLES = ("oem_finance",)
+EXTERNAL_ROLES = ("oem_finance", "sip_accounts")
 EXTERNAL_ROLE_PATHS = {
     "oem_finance": (
         "/api/auth/me",
@@ -84,7 +86,35 @@ EXTERNAL_ROLE_PATHS = {
         # Counts + finance totals for a month/year. No contacts, no dealer commercials.
         "/api/reports/oem-monthly",
     ),
+    # Family SIP Balance cash log — another organisation. No CRM desks.
+    "sip_accounts": (
+        "/api/auth/me",
+        "/api/auth/change-password",
+    ),
 }
+# Prefix allowlists for outside roles with many routes under one desk.
+EXTERNAL_ROLE_PREFIXES = {
+    "sip_accounts": ("/api/sip",),
+}
+
+
+def external_path_allowed(role: str, path: str) -> bool:
+    """Exact paths plus optional prefixes (sip desk). Fail closed."""
+    role = str(role or "").strip().lower()
+    path = (path or "").rstrip("/") or "/"
+    if path in EXTERNAL_ROLE_PATHS.get(role, ()):
+        return True
+    for prefix in EXTERNAL_ROLE_PREFIXES.get(role, ()):
+        p = (prefix or "").rstrip("/") or "/"
+        if path == p or path.startswith(p + "/"):
+            return True
+    return False
+
+
+def external_deny_detail(role: str) -> str:
+    if str(role or "").strip().lower() == "sip_accounts":
+        return "This account can only open the Family SIP cash log."
+    return "This account can only open the OEM finance report."
 
 
 def _secret():
@@ -320,9 +350,8 @@ def build_router(db):
         role = str(user.get("role") or "").strip().lower()
         if role in EXTERNAL_ROLES:
             path = (request.url.path or "").rstrip("/") or "/"
-            if path not in EXTERNAL_ROLE_PATHS.get(role, ()):
-                raise HTTPException(
-                    403, "This account can only open the OEM finance report.")
+            if not external_path_allowed(role, path):
+                raise HTTPException(403, external_deny_detail(role))
         return user
 
     async def owner_only(user=Depends(current_user)):
@@ -519,9 +548,11 @@ def build_router(db):
                 raise HTTPException(422, "A user ID cannot contain '@' — that looks like an email")
         role = body.role if body.role in ALLOWED_ROLES else "executive"
         name = (body.name or "").strip()
-        # OEM finance is an outside login — there is no Staff & Reports row to pick.
+        # Outside logins — no Staff & Reports row to pick.
         if role == "oem_finance" and not name:
             name = login_id or "OEM Finance"
+        if role == "sip_accounts" and not name:
+            name = login_id or "SIP Accounts"
         doc = {"userId": user_id, "email": email,
                "loginId": login_id, "loginIdNorm": norm,
                "passwordHash": hash_password(pw),

@@ -27,8 +27,10 @@ import server  # noqa: E402
 
 OWNER_EMAIL = "sip-owner@euler.com"
 OWNER_PASSWORD = "sip-owner-pass"
-ACCOUNTS_EMAIL = "sip-accounts@euler.com"
-ACCOUNTS_PASSWORD = "sip-accounts-pass"
+SIP_ACCOUNTS_EMAIL = "sip-cash@outside.com"
+SIP_ACCOUNTS_PASSWORD = "sip-cash-pass"
+EULER_ACCOUNTS_EMAIL = "euler-accounts@euler.com"
+EULER_ACCOUNTS_PASSWORD = "euler-accounts-pass"
 AUTH_DB = server.db
 
 
@@ -48,11 +50,20 @@ async def client(monkeypatch):
         upsert=True,
     )
     await AUTH_DB.users.update_one(
-        {"email": ACCOUNTS_EMAIL},
+        {"email": SIP_ACCOUNTS_EMAIL},
         {"$set": {
-            "email": ACCOUNTS_EMAIL, "name": "SIP Accounts", "role": "accounts",
-            "userId": "sip-accounts",
-            "passwordHash": server.authmod.hash_password(ACCOUNTS_PASSWORD),
+            "email": SIP_ACCOUNTS_EMAIL, "name": "Outside SIP Cash", "role": "sip_accounts",
+            "userId": "sip-cash-user", "loginId": "sipcash", "loginIdNorm": "sipcash",
+            "passwordHash": server.authmod.hash_password(SIP_ACCOUNTS_PASSWORD),
+        }},
+        upsert=True,
+    )
+    await AUTH_DB.users.update_one(
+        {"email": EULER_ACCOUNTS_EMAIL},
+        {"$set": {
+            "email": EULER_ACCOUNTS_EMAIL, "name": "Euler Accounts", "role": "accounts",
+            "userId": "euler-accounts",
+            "passwordHash": server.authmod.hash_password(EULER_ACCOUNTS_PASSWORD),
         }},
         upsert=True,
     )
@@ -77,9 +88,9 @@ async def client(monkeypatch):
 
 
 @pytest_asyncio.fixture
-async def accounts_client(client):
+async def sip_accounts_client(client):
     r = await client.post("/api/auth/login", json={
-        "email": ACCOUNTS_EMAIL, "password": ACCOUNTS_PASSWORD,
+        "email": SIP_ACCOUNTS_EMAIL, "password": SIP_ACCOUNTS_PASSWORD,
     })
     assert r.status_code == 200, r.text
     client.headers.update({"Authorization": f"Bearer {r.json()['token']}"})
@@ -172,8 +183,8 @@ async def test_owner_member_balance_deposit_date_only(client):
 
 
 @pytest.mark.asyncio
-async def test_accounts_can_log_not_manage_members(accounts_client, client):
-    # Owner creates member first (reuse owner token briefly)
+async def test_sip_accounts_can_log_not_manage_or_open_crm(sip_accounts_client, client):
+    # Owner creates member first
     r = await client.post("/api/auth/login", json={"email": OWNER_EMAIL, "password": OWNER_PASSWORD})
     client.headers.update({"Authorization": f"Bearer {r.json()['token']}"})
     created = await client.post("/api/sip/members", json={
@@ -183,15 +194,15 @@ async def test_accounts_can_log_not_manage_members(accounts_client, client):
     assert created.status_code == 200, created.text
     mid = created.json()["memberId"]
 
-    # Switch to accounts
+    # Outside SIP cash-log login
     r2 = await client.post("/api/auth/login", json={
-        "email": ACCOUNTS_EMAIL, "password": ACCOUNTS_PASSWORD,
+        "email": SIP_ACCOUNTS_EMAIL, "password": SIP_ACCOUNTS_PASSWORD,
     })
     client.headers.update({"Authorization": f"Bearer {r2.json()['token']}"})
 
     board = await client.get("/api/sip/board")
     assert board.status_code == 200
-    assert board.json()["role"] == "accounts"
+    assert board.json()["role"] == "sip_accounts"
 
     forbid = await client.post("/api/sip/members", json={"name": "Nope", "sipAmount": 1000})
     assert forbid.status_code == 403
@@ -203,6 +214,28 @@ async def test_accounts_can_log_not_manage_members(accounts_client, client):
         "balance": 8000, "asOfDate": "2026-12-03",
     })
     assert ok_bal.status_code == 200, ok_bal.text
+
+    # Cannot open Euler CRM lead register
+    crm = await client.get("/api/leads")
+    assert crm.status_code == 403
+
+    # Euler CRM Accounts role cannot open SIP desk
+    r3 = await client.post("/api/auth/login", json={
+        "email": EULER_ACCOUNTS_EMAIL, "password": EULER_ACCOUNTS_PASSWORD,
+    })
+    assert r3.status_code == 200, r3.text
+    client.headers.update({"Authorization": f"Bearer {r3.json()['token']}"})
+    blocked = await client.get("/api/sip/board")
+    assert blocked.status_code == 403
+
+
+def test_external_path_helper_allows_sip_prefix():
+    assert server.authmod.external_path_allowed("sip_accounts", "/api/sip/board")
+    assert server.authmod.external_path_allowed("sip_accounts", "/api/sip/members/x/balance")
+    assert server.authmod.external_path_allowed("sip_accounts", "/api/auth/me")
+    assert not server.authmod.external_path_allowed("sip_accounts", "/api/leads")
+    assert "sip_accounts" in server.authmod.ALLOWED_ROLES
+    assert "sip_accounts" in server.authmod.EXTERNAL_ROLES
 
 
 @pytest.mark.asyncio
