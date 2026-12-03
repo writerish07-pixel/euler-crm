@@ -242,11 +242,12 @@ async def test_mocked_coulson_sync(client, monkeypatch):
               if r["variant"] == "Maxx (PV)")
     assert pm["exShowroom"] == 770000
     assert pm["oemSyncedAt"]
-    assert pm["sellingExShowroom"] == 770000
-    assert pm["turboUplift"] == 0
+    # Price Master keeps OEM/Coulson base; selling/list use Dec-2026 circular.
+    assert pm["sellingExShowroom"] == 815000
+    assert pm["turboUplift"] == 45000
     plist = next(r for g in (await client.get("/api/price-list", params={"model": "Turbo Max"})).json()["models"]
                  for r in g["rows"] if r["variant"] == "Maxx (PV)")
-    assert plist["exShowroom"] == 770000
+    assert plist["exShowroom"] == 815000
 
 
 OEM_MAXX_DV220 = 785713.33
@@ -277,12 +278,13 @@ async def test_sync_writes_oem_invoice_price_to_master_and_list(client, monkeypa
               if row["variant"] == "Maxx (DV220)")
     assert pm["exShowroom"] == OEM_MAXX_DV220
     assert pm["oemSyncedAt"]
-    assert pm["sellingExShowroom"] == OEM_MAXX_DV220
-    assert pm["turboUplift"] == 0
+    # OEM base stays on Master; Dec circular is the selling/list figure.
+    assert pm["sellingExShowroom"] == 855000
+    assert abs(pm["turboUplift"] - (855000 - OEM_MAXX_DV220)) < 0.02
 
     plist = next(row for g in (await client.get("/api/price-list", params={"model": "Turbo Max"})).json()["models"]
                  for row in g["rows"] if row["variant"] == "Maxx (DV220)")
-    assert plist["exShowroom"] == OEM_MAXX_DV220
+    assert plist["exShowroom"] == 855000
     assert plist["oemSyncedAt"]
 
 

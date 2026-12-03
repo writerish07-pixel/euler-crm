@@ -619,16 +619,20 @@ async def test_cancelled_deal_does_not_keep_the_gross_hold(client):
 async def test_cancelled_pack_does_not_keep_the_gross_hold(client):
     lid = "LD-GROSS-PACK-CANCEL"
     await server.db.leads.delete_many({"leadId": lid})
+    # Pin billed day before Dec-2026 circular so recompute does not lift Maxx (FB)
+    # from the Sept ₹7,75,000 figure to the Dec absolute ₹7,90,000 list.
     unit = {
         "model": "Turbo Max", "variant": "Maxx (FB)",
         "exShowroom": 775000, "insuranceAmount": 19000, "insurance": 19000,
         "cxDemand": 790000, "useDealPrice": True,
+        "soldDate": "2026-08-10", "schemeAsOf": "2026-08-10",
     }
     await server.db.leads.insert_one({
         "leadId": lid, "customerName": "Pack Cancel", "mobile": "9571964305",
         "interestedModel": "Turbo Max", "variant": "Maxx (FB)", "executive": "Amit",
         "accountStatus": "Cancelled", "currentStatus": "Lost", "dealCancelled": True,
         "sameOrderMultiUnit": True, "vehicleCount": 2,
+        "bookingDate": "2026-08-10", "soldDate": "2026-08-10",
         "exShowroom": 775000, "rto": 2200, "insuranceAmount": 19000,
         "cxDemand": 1580000, "useDealPrice": True,
         "units": [
