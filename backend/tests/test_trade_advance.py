@@ -406,8 +406,9 @@ def test_documented_ta_templates_match_sender_variable_counts():
     assert out["ta_daily_statement"] == [1, 2, 3]
     assert out["ta_day25_clear"] == [1, 2, 3, 4]
     assert out["ta_low_balance"] == [1, 2, 3, 4]
+    assert out["sip_balance_alert"] == [1, 2, 3, 4, 5, 6, 7, 8]
     # Bodies must not start/end with a variable (Meta rule).
-    for name in ("ta_daily_statement", "ta_day25_clear", "ta_low_balance"):
+    for name in ("ta_daily_statement", "ta_day25_clear", "ta_low_balance", "sip_balance_alert"):
         for sec in re.split(r"\n## ", doc):
             if f"`{name}`" in sec[:80]:
                 body = re.findall(r"```\n(.*?)```", sec, re.S)[0].strip()

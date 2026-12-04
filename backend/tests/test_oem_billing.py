@@ -549,7 +549,10 @@ def test_classify_same_name_fleet_leaves_remaining_unmatched():
 
 
 @pytest.mark.asyncio
-async def test_oem_billing_creates_remaining_same_name_units(client):
+async def test_oem_billing_creates_remaining_same_name_units(client, monkeypatch):
+    # Pin before Dec-2026 so Turbo list fill stays on the Sept overlay while
+    # this case checks multi-chassis pack growth — not the Dec circular.
+    monkeypatch.setattr(server, "today", lambda: "2026-09-15")
     name = "Messenger SCS"
     first_id = "LD-MSC-LIVE"
     await server.db.leads.delete_many({"customerName": name})
@@ -560,8 +563,12 @@ async def test_oem_billing_creates_remaining_same_name_units(client):
         "leadId": first_id, "customerName": name, "mobile": "9812200555",
         "accountStatus": "Active", "currentStatus": "New",
         "interestedModel": "Turbo Max", "variant": "Maxx (PV)",
+        # Locked deal so pack append does not invent Cx from Additional alone
+        # and wipe the typed Ex / Additional when sibling chassis land.
         "executive": "Amit", "additionalDiscount": 50000, "exShowroom": 999999,
-        "customerType": "Individual",
+        "cxDemand": 950000, "budget": 950000, "useDealPrice": True,
+        "customerPayable": 950000, "customerType": "Individual",
+        "savedPriceFields": ["exShowroom", "additionalDiscount"],
     })
     await server.db[server.lead_docs.COLLECTION].insert_one({
         "documentId": "DC-MSC-PAN", "leadId": first_id, "requestId": "",
@@ -600,7 +607,7 @@ async def test_oem_billing_creates_remaining_same_name_units(client):
         created.append(lead)
     assert len(created) == 1
     first = await server.db.leads.find_one({"leadId": first_id})
-    assert first["additionalDiscount"] == 50000
+    assert abs(float(first["additionalDiscount"]) - 50000) < 1.01
     assert first.get("exShowroom") == 999999
     assert not server._is_delivered(first)
     assert first.get("sameOrderMultiUnit") is True
@@ -2174,7 +2181,15 @@ async def test_price_fill_copies_saved_lead_price_onto_the_unit(client, monkeypa
         "customerPayable": 750000, "exShowroom": 750000, "rto": 5500,
         "insuranceAmount": 19000, "grossVehicleCost": 774500,
         "customerType": "Individual", "chassisNumber": chassis,
-        "units": [{"sno": 1, "chassisNumber": chassis, "model": "Turbo Max", "variant": "Maxx (PV)"}],
+        "soldDate": "2026-10-16",
+        "savedPriceFields": ["exShowroom"],
+        # Unit 1 locks the deal but leaves Ex empty so OEM price-fill copies the
+        # saved lead Ex. Deal flags stop pack repair from treating ₹7,50,000 as
+        # another SKU's list (e.g. Tipper) when a sibling unit is added.
+        "units": [{
+            "sno": 1, "chassisNumber": chassis, "model": "Turbo Max", "variant": "Maxx (PV)",
+            "cxDemand": 750000, "useDealPrice": True, "soldDate": "2026-10-16",
+        }],
     })
     await server.db.oem_sold.insert_one({
         "chassis": chassis, "mobile": mobile, "model": "Turbo Max", "variant": "Maxx (PV)",

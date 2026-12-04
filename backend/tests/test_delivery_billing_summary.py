@@ -305,6 +305,8 @@ async def client(monkeypatch):
         return {"ok": True, "operation": "skipped"}
 
     monkeypatch.setattr(server, "sheet_sync", noop_sync)
+    # August booking fixtures must keep the pre-Dec Turbo list.
+    monkeypatch.setattr(server, "today", lambda: "2026-08-15")
     transport = httpx.ASGITransport(app=server.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         r = await c.post("/api/auth/login", json={"email": "owner@euler.com", "password": "euler@123"})
