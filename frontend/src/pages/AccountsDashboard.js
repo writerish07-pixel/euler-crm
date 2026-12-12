@@ -315,7 +315,7 @@ export default function AccountsDashboard() {
 
 function RefundSummaryModal({ row, canRefunded, onClose, onDone }) {
   const [pos, setPos] = useState(null);
-  const [form, setForm] = useState({ amount: "", paymentMode: "Cash", date: todayISO(), reference: "", narration: "Cancelled deal refund" });
+  const [form, setForm] = useState({ amount: "", paymentMode: "Cash", date: todayISO(), reference: "", narration: "Cancelled deal refund", financeFileNumber: "" });
   const [chequeId, setChequeId] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -325,18 +325,39 @@ function RefundSummaryModal({ row, canRefunded, onClose, onDone }) {
     }).catch(() => setPos({ excessReceived: row.excessReceived }));
   }, [row.leadId, row.excessReceived]);
   const held = Number((pos && pos.excessReceived) ?? row.excessReceived ?? 0);
+  const dos = (pos?.financeDos || []).filter((d) => Number(d.reversible) > 0.01);
+  const doMode = form.paymentMode === "DO reverse";
+  const selectedDo = dos.find((d) => d.financeFileNumber === form.financeFileNumber) || (dos.length === 1 ? dos[0] : null);
+  const modes = dos.length ? ["Cash", "UPI", "Cheque", "NEFT", "DO reverse"] : ["Cash", "UPI", "Cheque", "NEFT"];
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  const onMode = (e) => {
+    const paymentMode = e.target.value;
+    setForm((f) => ({
+      ...f,
+      paymentMode,
+      financeFileNumber: paymentMode === "DO reverse" && dos.length === 1 ? dos[0].financeFileNumber : f.financeFileNumber,
+      amount: paymentMode === "DO reverse" && dos.length === 1 ? String(dos[0].reversible) : f.amount,
+    }));
+  };
   const submit = async () => {
     if (!canRefunded) return;
-    if (!form.amount || +form.amount <= 0) return toast.error("Enter a refund amount");
+    if (!form.amount || +form.amount <= 0) return toast.error(doMode ? "Enter a DO reverse amount" : "Enter a refund amount");
     if (form.paymentMode === "Cheque" && !chequeId) return toast.error("Photograph the refund cheque first");
+    if (doMode && dos.length > 1 && !form.financeFileNumber) return toast.error("Choose the finance file whose DO is being reversed");
     setBusy(true);
     try {
-      await post(`/leads/${row.leadId}/refund`, { ...form, amount: +form.amount, documentId: chequeId });
-      toast.success(`Refunded ${inr(+form.amount)} — Payment Ledger and the lead are updated`);
+      await post(`/leads/${row.leadId}/refund`, {
+        ...form,
+        amount: +form.amount,
+        documentId: chequeId,
+        financeFileNumber: doMode ? (form.financeFileNumber || selectedDo?.financeFileNumber || "") : "",
+      });
+      toast.success(doMode
+        ? `DO reverse recorded · ${inr(+form.amount)}`
+        : `Refunded ${inr(+form.amount)} — Payment Ledger and the lead are updated`);
       onDone();
     } catch (e) {
-      toast.error(apiErrorMessage(e, "Refund failed"));
+      toast.error(apiErrorMessage(e, doMode ? "DO reverse failed" : "Refund failed"));
     } finally { setBusy(false); }
   };
   return (
@@ -353,6 +374,12 @@ function RefundSummaryModal({ row, canRefunded, onClose, onDone }) {
           <div className="text-sm space-y-1 mb-3">
             <div className="flex justify-between"><span className="text-ink-soft">Reason</span><span>{row.cancelReason || "—"}</span></div>
             <div className="flex justify-between"><span className="text-ink-soft">Still held</span><span className="font-mono font-semibold text-amber-700">{inr(held)}</span></div>
+            {Number(pos?.doHeld) > 0.01 && (
+              <>
+                <div className="flex justify-between"><span className="text-ink-soft">Customer money</span><span className="font-mono">{inr(pos.customerHeld)}</span></div>
+                <div className="flex justify-between"><span className="text-ink-soft">Finance DO</span><span className="font-mono">{inr(pos.doHeld)}</span></div>
+              </>
+            )}
             <div className="flex justify-between"><span className="text-ink-soft">Already refunded</span><span className="font-mono">{inr(row.refundedAmount)}</span></div>
           </div>
           <LeadDocsStrip
@@ -367,17 +394,29 @@ function RefundSummaryModal({ row, canRefunded, onClose, onDone }) {
                 <Field label="Refund (₹)"><Input data-testid="acct-refund-amount" type="number" value={form.amount} onChange={set("amount")} /></Field>
                 <Field label="Date"><Input type="date" value={form.date} onChange={set("date")} /></Field>
                 <Field label="Mode">
-                  <Select data-testid="acct-refund-mode" value={form.paymentMode} onChange={set("paymentMode")}>
-                    {["Cash", "UPI", "Cheque", "NEFT"].map((m) => <option key={m}>{m}</option>)}
+                  <Select data-testid="acct-refund-mode" value={form.paymentMode} onChange={onMode}>
+                    {modes.map((m) => <option key={m}>{m}</option>)}
                   </Select>
                 </Field>
-                <Field label="Reference"><Input value={form.reference} onChange={set("reference")} /></Field>
+                <Field label={doMode ? "DO reverse reference" : "Reference"}><Input value={form.reference} onChange={set("reference")} /></Field>
               </div>
+              {doMode && (
+                <Field label="Finance file">
+                  <Select data-testid="acct-refund-do-file" value={form.financeFileNumber || selectedDo?.financeFileNumber || ""} onChange={set("financeFileNumber")}>
+                    {dos.length !== 1 && <option value="">Choose finance file</option>}
+                    {dos.map((d) => (
+                      <option key={d.financeFileNumber} value={d.financeFileNumber}>
+                        {d.financeFileNumber} · {d.financer || "Financer"} · {inr(d.reversible)}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+              )}
               {form.paymentMode === "Cheque" && (
                 <RefundChequePick leadId={row.leadId} documentId={chequeId} onUploaded={setChequeId} />
               )}
               <Button data-testid="acct-refunded-btn" onClick={submit} disabled={busy}>
-                {busy ? "Recording…" : "Refunded"}
+                {busy ? "Recording…" : doMode ? "Record DO reverse" : "Refunded"}
               </Button>
             </div>
           )}

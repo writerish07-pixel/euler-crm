@@ -54,25 +54,30 @@ function stageTone(days) {
   return "text-ink-soft";
 }
 
-function eulerChassis(row) {
+function eulerChassisList(row) {
   const found = rowLineItems(row).flatMap((li) => lineChassisList(li))
     .map((c) => String(c || "").trim().toUpperCase())
     .filter(Boolean);
-  return found[0] || "";
+  const direct = String(row.chassis || row.chassisNumber || "").trim().toUpperCase();
+  if (direct) found.push(direct);
+  return [...new Set(found)];
 }
 
 function groupEulerByChassis(rows) {
   const groups = [];
   const index = new Map();
   for (const row of rows) {
-    const chassis = eulerChassis(row) || "No chassis";
-    let group = index.get(chassis);
-    if (!group) {
-      group = { chassis, claims: [] };
-      index.set(chassis, group);
-      groups.push(group);
+    const keys = eulerChassisList(row);
+    const chassisKeys = keys.length ? keys : ["No chassis"];
+    for (const chassis of chassisKeys) {
+      let group = index.get(chassis);
+      if (!group) {
+        group = { chassis, claims: [] };
+        index.set(chassis, group);
+        groups.push(group);
+      }
+      group.claims.push(row);
     }
-    group.claims.push(row);
   }
   for (const group of groups) {
     group.claims.sort((a, b) => String(a.createdAt || a.createdDate || "").localeCompare(String(b.createdAt || b.createdDate || "")));

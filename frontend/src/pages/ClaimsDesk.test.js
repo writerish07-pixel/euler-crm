@@ -71,7 +71,10 @@ jest.mock("../lib/api", () => ({
         stageDays: 10,
         stageSinceDate: "2026-12-02",
         stageOverdue: false,
-        lineItems: [{ lineId: "L1", description: "No vehicle", chassis: "MD9TRAIL01", leadIds: [] }],
+        lineItems: [
+          { lineId: "L1", description: "No vehicle", chassis: "MD9TRAIL01", leadIds: [] },
+          { lineId: "L2", description: "Second vehicle", chassis: "MD9TRAIL02", leadIds: [] },
+        ],
         leadIds: [],
         linkedLineCount: 0,
         registerMatch: { state: "unknown_lead" },
@@ -125,6 +128,12 @@ test("jobs open the unfiled claim and the old screens stay one click away", asyn
   await act(async () => { await Promise.resolve(); });
   expect(el.querySelector("[data-testid='oem-chassis-trail']")).toBeTruthy();
   expect(el.textContent).toContain("MD9TRAIL01");
+  expect(el.textContent).toContain("MD9TRAIL02");
+  expect(el.querySelector("[data-testid='oem-chassis-trail']")).toBeTruthy();
+  expect(el.querySelector("[data-testid='oem-chassis-trail']").textContent).toContain("MD9TRAIL01");
+  expect(el.querySelector("[data-testid='oem-chassis-trail']").textContent).toContain("MD9TRAIL02");
+  expect(el.querySelector("[data-testid='oem-chassis-MD9TRAIL01']")).toBeTruthy();
+  expect(el.querySelector("[data-testid='oem-chassis-MD9TRAIL02']")).toBeTruthy();
   expect(el.textContent).toContain("10d under Dealer Development Approval");
   expect(el.textContent).toContain("since");
   await act(async () => { root.unmount(); });

@@ -196,6 +196,27 @@ async def test_executive_with_no_bookings_still_reports(client):
 
 
 @pytest.mark.asyncio
+async def test_executive_oem_billed_uses_the_matched_crm_executive(client, monkeypatch):
+    """Billing rows name the matched lead on crmExecutive, not executive."""
+    async def fake_billing(_db, _leads=None):
+        return [{
+            "chassis": "CH-OEM-EXEC",
+            "soldDate": server.today(),
+            "undated": False,
+            "crmExecutive": "Amit",
+        }]
+
+    monkeypatch.setattr(server.oem_sync, "list_oem_billing", fake_billing)
+    d = (await client.get("/api/reports/daily/executive/Amit")).json()
+    assert d["oemBilledToday"] == 1
+    assert d["oemBilledMtd"] == 1
+    owner = (await client.get("/api/reports/daily/owner")).json()
+    amit = next(e for e in owner["executives"] if e["name"] == "Amit")
+    assert amit["oemBilledToday"] == 1
+    assert amit["oemBilledMtd"] == 1
+
+
+@pytest.mark.asyncio
 async def test_target_attainment_is_computed(client):
     staff = (await client.get("/api/staff")).json()
     amit = next(s for s in staff if s["name"] == "Amit")
