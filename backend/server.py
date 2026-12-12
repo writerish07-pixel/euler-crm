@@ -1734,7 +1734,7 @@ async def recompute_lead(lead_id):
     ]).to_list(1)
     total_received = ce.round2(agg[0]["total"]) if agg else 0.0
     refund_agg = await db.payments.aggregate([
-        {"$match": {"leadId": lead_id, "entryType": "Refund"}},
+        {"$match": {"leadId": lead_id, "entryType": {"$in": ["Refund", "DoReverse"]}}},
         {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
     ]).to_list(1)
     refunded_amount = ce.round2(-refund_agg[0]["total"]) if refund_agg else 0.0
@@ -2350,6 +2350,8 @@ class RefundIn(BaseModel):
     reference: str = ""
     # Cheque refunds must attach a scan (documentId of kind refund_cheque).
     documentId: str = ""
+    # DO reverse on a cancelled lead names the finance file the DO was recorded on.
+    financeFileNumber: str = ""
 
 
 class DeliveryIn(BaseModel):
@@ -4079,7 +4081,7 @@ async def _daily_report_data() -> dict:
         sold = str(row.get("soldDate") or "").strip()[:10]
         if not sold or row.get("undated"):
             continue
-        exec_key = _norm_name(row.get("executive"))
+        exec_key = _norm_name(row.get("crmExecutive") or row.get("executive"))
         if sold == td:
             oem_billed_today += 1
             if exec_key:
@@ -12371,7 +12373,7 @@ async def _finance_credit_and_shortfall(lead_id, file_number, exclude_receipt=""
         if et == "Refund":
             continue
         amt = ce.num(p.get("amount"))
-        if et == "FinanceShortfall":
+        if et in ("FinanceShortfall", "DoReverse"):
             shortfalls = ce.round2(shortfalls + abs(amt))
         elif amt > 0:
             credits = ce.round2(credits + amt)
@@ -12521,7 +12523,7 @@ async def delete_payment(receipt_number: str, act=Depends(actor)):
     if (pay.get("paymentMode") or "") == "Finance":
         try:
             import trade_advance as ta
-            if (pay.get("entryType") or "") == "FinanceShortfall":
+            if (pay.get("entryType") or "") in ("FinanceShortfall", "DoReverse"):
                 fdoc = await db.finance.find_one({"fileNumber": file_number}) or {}
                 await ta.consume_for_finance(
                     financer=fdoc.get("financer") or pay.get("financerName") or "",
@@ -12573,17 +12575,39 @@ async def _refund_position(lead_id, lead=None):
     payable = _receipt_payable(lead, await get_scheme_rows())
     rows = await db.payments.find({"leadId": lead_id}).to_list(2000)
     received = ce.round2(sum(ce.num(p.get("amount")) for p in rows))
-    refunded = ce.round2(sum(-ce.num(p.get("amount")) for p in rows if p.get("entryType") == "Refund"))
+    refunded = ce.round2(sum(
+        -ce.num(p.get("amount")) for p in rows
+        if p.get("entryType") in ("Refund", "DoReverse")))
     if lead.get("dealCancelled"):
-        # No vehicle to set the money against any more, so the whole balance is the
-        # customer's. `received` is already net of refunds, so this also stops being
-        # refundable once it has been returned.
+        # No vehicle to set the money against any more, so the whole balance is still
+        # held. `received` is already net of refunds and DO reverses.
         excess = ce.round2(max(0.0, received))
     else:
         excess = ce.round2(max(0.0, received - payable)) if payable > 0 else 0.0
+    finance_dos = []
+    if lead.get("dealCancelled"):
+        files = await db.finance.find({"leadId": lead_id}).to_list(50)
+        for f in files:
+            file_number = str(f.get("fileNumber") or "").strip()
+            if not file_number:
+                continue
+            reversible = await _finance_commitment_excluding(lead_id, file_number, "")
+            if reversible <= 0.01:
+                continue
+            finance_dos.append({
+                "financeFileNumber": file_number,
+                "financer": f.get("financer") or "",
+                "reversible": reversible,
+                "receivedAgainstFile": ce.round2(ce.num(f.get("receivedAgainstFile"))),
+                "sanctionedAmount": ce.round2(ce.num(f.get("sanctionedAmount"))),
+            })
+    do_held = ce.round2(sum(ce.num(d["reversible"]) for d in finance_dos))
     return {"customerPayable": ce.round2(payable), "totalReceived": received,
             "refundedAmount": refunded, "excessReceived": excess,
-            "dealCancelled": bool(lead.get("dealCancelled"))}
+            "dealCancelled": bool(lead.get("dealCancelled")),
+            "financeDos": finance_dos,
+            "doHeld": do_held,
+            "customerHeld": ce.round2(max(0.0, excess - do_held))}
 
 
 @api.get("/leads/{lead_id}/refund-position")
@@ -12615,8 +12639,11 @@ async def refund_excess_payment(lead_id: str, body: RefundIn, act=Depends(actor)
     if amount > pos["excessReceived"] + 0.01:
         raise HTTPException(422, f"Refund ₹{amount} is more than the excess held on this lead "
                                  f"(₹{pos['excessReceived']}).")
+    mode = str(body.paymentMode or "").strip()
+    if mode.lower() in ("do reverse", "doreverse", "do-reverse"):
+        return await _record_do_reverse(lead_id, lead, body, amount, pos, act)
     cheque_id = str(body.documentId or "").strip()
-    if str(body.paymentMode or "").strip().lower() == "cheque":
+    if mode.lower() == "cheque":
         if not cheque_id:
             raise HTTPException(422, "Attach a photo of the refund cheque before recording a Cheque refund.")
         cheque = await lead_docs.get_meta(db, cheque_id)
@@ -12648,13 +12675,99 @@ async def refund_excess_payment(lead_id: str, body: RefundIn, act=Depends(actor)
     }
     await db.payments.insert_one(doc)
     await sheet_sync("payments", doc)
-    if cheque_id and str(body.paymentMode or "").strip().lower() == "cheque":
+    if cheque_id and mode.lower() == "cheque":
         await lead_docs.bind_refund_cheque(db, cheque_id, lead_id, entry_id)
     await recompute_lead(lead_id)
     await _refresh_billing_summary_if_delivered(lead_id)
     await write_audit(act, "refund", "payment", leadId=lead_id, paymentId=entry_id,
                       old={"totalReceived": pos["totalReceived"], "excessReceived": pos["excessReceived"]},
                       new={"amount": amount, "mode": body.paymentMode, "runningTotal": running})
+    return {"refund": clean(doc), **(await _refund_position(lead_id))}
+
+
+async def _record_do_reverse(lead_id, lead, body, amount, pos, act):
+    """Undo a finance DO after the customer cancelled. Does not reopen outstanding."""
+    if not lead.get("dealCancelled"):
+        raise HTTPException(422, "DO reverse is only available after the lead is cancelled.")
+    dos = pos.get("financeDos") or []
+    if not dos:
+        raise HTTPException(422, "This cancelled lead has no finance DO left to reverse.")
+    file_number = str(body.financeFileNumber or "").strip()
+    if not file_number and len(dos) == 1:
+        file_number = dos[0]["financeFileNumber"]
+    if not file_number:
+        raise HTTPException(422, "Choose the finance file whose DO is being reversed.")
+    match = next((d for d in dos if d["financeFileNumber"] == file_number), None)
+    if not match:
+        raise HTTPException(422, f"Finance file {file_number} has no DO left to reverse on this lead.")
+    reversible = ce.round2(ce.num(match.get("reversible")))
+    if amount > reversible + 0.01:
+        raise HTTPException(
+            422,
+            f"DO reverse ₹{amount} is more than the ₹{reversible} still recorded on finance file {file_number}.",
+        )
+    f = await db.finance.find_one({"fileNumber": file_number, "leadId": lead_id}) or {}
+    received = ce.round2(ce.num(f.get("receivedAgainstFile")))
+    left = ce.round2(reversible - amount)
+    if received > left + 0.01:
+        raise HTTPException(
+            422,
+            f"Cannot reverse ₹{amount} — the financer has already disbursed ₹{received} "
+            f"against finance file {file_number}. Return that disbursement to the financer "
+            f"first, then reverse the DO.",
+        )
+    refund_date = body.date or today()
+    recent = await db.payments.find_one(
+        {"leadId": lead_id, "entryType": "DoReverse", "financeFileNumber": file_number,
+         "amount": ce.round2(-amount)},
+        sort=[("_id", -1)])
+    if recent and recent.get("recordedAt"):
+        try:
+            if (datetime.now(timezone.utc) - datetime.fromisoformat(recent["recordedAt"])).total_seconds() < 4:
+                raise HTTPException(409, "Duplicate submission detected — this DO reverse was just recorded.")
+        except HTTPException:
+            raise
+        except (TypeError, ValueError):
+            pass
+    entry_id = await next_id("do_reverse", "DR26")
+    running = ce.round2(pos["totalReceived"] - amount)
+    narration = (body.narration or "").strip() or f"DO reverse · {match.get('financer') or 'financer'} · {file_number}"
+    if body.reference.strip():
+        narration = f"{narration} · Ref {body.reference.strip()}"
+    finance_pays = await db.payments.find({
+        "leadId": lead_id, "paymentMode": "Finance", "financeFileNumber": file_number,
+    }).to_list(2000)
+    unit_splits, unit_snos = _allocate_shortfall_unit_splits(lead, finance_pays, amount)
+    doc = {
+        "receiptNumber": entry_id, "leadId": lead_id, "customerName": lead.get("customerName", ""),
+        "date": refund_date, "amount": ce.round2(-amount), "paymentMode": "Finance",
+        "entryType": "DoReverse", "narration": narration, "runningTotal": running,
+        "outstandingBalance": 0.0,
+        "paymentId": f"DR{uuid.uuid4().hex[:12]}",
+        "financerName": match.get("financer") or f.get("financer") or "",
+        "financeFileNumber": file_number,
+        "refundReference": body.reference.strip(), "recordedAt": now_iso(),
+        "unitSnos": unit_snos or [1],
+        "allocation": "club" if len(unit_snos) != 1 else "separate",
+        "unitSplits": unit_splits,
+    }
+    await db.payments.insert_one(doc)
+    await sheet_sync("payments", doc)
+    try:
+        import trade_advance as ta
+        await ta.release_for_file_amount(file_number, amount)
+    except Exception:
+        logging.exception("trade_advance release on DO reverse failed for %s", file_number)
+    await _rebuild_payment_running_totals(lead_id)
+    await _rebuild_finance_file_from_payments(lead_id, file_number)
+    await recompute_lead(lead_id)
+    await _refresh_billing_summary_if_delivered(lead_id)
+    await write_audit(act, "do_reverse", "payment", leadId=lead_id, paymentId=entry_id,
+                      financeFileNumber=file_number,
+                      old={"totalReceived": pos["totalReceived"], "excessReceived": pos["excessReceived"],
+                           "sanctionedAmount": f.get("sanctionedAmount")},
+                      new={"amount": amount, "mode": "DO reverse", "runningTotal": running,
+                           "financeFileNumber": file_number})
     return {"refund": clean(doc), **(await _refund_position(lead_id))}
 
 

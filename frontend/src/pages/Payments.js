@@ -51,7 +51,7 @@ export default function Payments() {
   };
 
   const remove = async (r) => {
-    const label = r.entryType === "Refund" ? "refund" : "receipt";
+    const label = r.entryType === "Refund" ? "refund" : r.entryType === "DoReverse" ? "DO reverse" : "receipt";
     if (!window.confirm(`Permanently delete ${label} ${r.receiptNumber} (${inr(r.amount)}) for ${r.leadId}? This cannot be undone.`)) return;
     try {
       await del(`/payments/${r.receiptNumber}`);
@@ -72,7 +72,7 @@ export default function Payments() {
     { key: "customerName", label: "Customer" },
     { key: "date", label: "Date", render: (r) => fmtDate(r.date) },
     { key: "amount", label: "Amount", align: "right", mono: true, render: (r) => <span className="font-semibold">{inr(r.amount)}</span> },
-    { key: "paymentMode", label: "Mode", render: (r) => <Badge>{r.entryType === "Refund" ? "Refund" : r.paymentMode}</Badge> },
+    { key: "paymentMode", label: "Mode", render: (r) => <Badge>{r.entryType === "Refund" ? "Refund" : r.entryType === "DoReverse" ? "DO reverse" : r.paymentMode}</Badge> },
     { key: "paymentReference", label: "UTR / cheque", mono: true, render: (r) => (
       <span data-testid={`payment-utr-${r.receiptNumber}`}>{r.paymentReference || "—"}</span>
     ) },

@@ -2361,6 +2361,18 @@ export function PaymentsTab({ lead, actions = {}, payments, masters, isOwner = f
   const excess = +(lead.excessReceived || 0);
   const refunded = +(lead.refundedAmount || 0);
   const dealCancelled = !!lead.dealCancelled;
+  const [refundPos, setRefundPos] = useState(null);
+  useEffect(() => {
+    if (!dealCancelled || excess <= 0) {
+      setRefundPos(null);
+      return undefined;
+    }
+    let live = true;
+    get(`/leads/${lead.leadId}/refund-position`).then((p) => { if (live) setRefundPos(p); }).catch(() => {});
+    return () => { live = false; };
+  }, [dealCancelled, excess, lead.leadId, refunded]);
+  const doHeld = Number(refundPos?.doHeld || 0);
+  const customerHeld = refundPos ? Number(refundPos.customerHeld || 0) : excess;
   const cashRemaining = Number(financeFile?.fileOutstanding) || 0;
   const taCovered = Number(financeFile?.taCoveredAmount) || 0;
   const fileRemaining = Number.isFinite(Number(financeFile?.effectiveOutstanding))
@@ -2408,6 +2420,7 @@ export function PaymentsTab({ lead, actions = {}, payments, masters, isOwner = f
   };
   const remove = async (p) => {
     const label = p.entryType === "Refund" ? "refund"
+      : p.entryType === "DoReverse" ? "DO reverse"
       : p.entryType === "FinanceShortfall" ? "finance shortfall"
       : "receipt";
     if (!window.confirm(`Permanently delete ${label} ${p.receiptNumber} (${inr(p.amount)})? This cannot be undone. Lead totals will be recalculated.`)) return;
@@ -2526,12 +2539,14 @@ export function PaymentsTab({ lead, actions = {}, payments, masters, isOwner = f
               <div className="text-xs text-ink-soft mt-0.5">
                 {refunded > 0 ? `${inr(refunded)} already refunded · ` : ""}
                 {dealCancelled
-                  ? "This lead was cancelled, so there is no vehicle to set this against — the whole balance belongs to the customer."
+                  ? (doHeld > 0.01
+                    ? `Customer money ${inr(customerHeld)} can be refunded by cash or bank. Finance DO ${inr(doHeld)} is reversed on the finance file, not paid out as cash.`
+                    : "This lead was cancelled, so there is no vehicle to set this against — the whole balance belongs to the customer.")
                   : "Money collected above Customer Payable. Refundable even after delivery or closure."}
               </div>
             </div>
           </div>
-          {excess > 0 && <RefundForm lead={lead} excess={excess} dealCancelled={dealCancelled} onSaved={onSaved} />}
+          {excess > 0 && <RefundForm lead={lead} excess={excess} dealCancelled={dealCancelled} financeDos={refundPos?.financeDos || []} onSaved={onSaved} />}
         </Card>
       )}
       <Card className="p-4 mb-4">
@@ -2600,14 +2615,16 @@ export function PaymentsTab({ lead, actions = {}, payments, masters, isOwner = f
         {payments.length === 0 && <div className="text-sm text-ink-faint text-center py-6">No payments recorded yet</div>}
         {payments.map((p) => {
           const isRefund = p.entryType === "Refund";
+          const isDoReverse = p.entryType === "DoReverse";
           const isShortfall = p.entryType === "FinanceShortfall";
           return (
-            <div key={p.receiptNumber} className={`flex flex-wrap items-center justify-between gap-2 border rounded-lg px-3 sm:px-4 py-2.5 ${isRefund || isShortfall ? "border-amber-200 bg-amber-50/50" : "border-line bg-white"}`}>
+            <div key={p.receiptNumber} className={`flex flex-wrap items-center justify-between gap-2 border rounded-lg px-3 sm:px-4 py-2.5 ${isRefund || isShortfall || isDoReverse ? "border-amber-200 bg-amber-50/50" : "border-line bg-white"}`}>
               <div>
-                <div className={`text-sm font-semibold ${isRefund || isShortfall ? "text-amber-700" : "text-ink"}`}>
+                <div className={`text-sm font-semibold ${isRefund || isShortfall || isDoReverse ? "text-amber-700" : "text-ink"}`}>
                   {inr(p.amount)}
-                  <Badge className="ml-1">{isRefund ? "Refund" : isShortfall ? "Finance → customer" : p.paymentMode}</Badge>
+                  <Badge className="ml-1">{isRefund ? "Refund" : isDoReverse ? "DO reverse" : isShortfall ? "Finance → customer" : p.paymentMode}</Badge>
                   {isRefund && p.paymentMode ? <span className="text-xs text-ink-faint ml-1">via {p.paymentMode}</span> : null}
+                  {isDoReverse && p.financerName ? <span className="text-xs text-ink-faint ml-1">{p.financerName}</span> : null}
                 </div>
                 <div className="text-xs text-ink-faint">
                   {p.receiptNumber}
@@ -2644,45 +2661,84 @@ export function PaymentsTab({ lead, actions = {}, payments, masters, isOwner = f
 
 /** Refund of surplus money. Not gated on delivery/closure — the excess is the
  *  customer's money, so it must be returnable at any point. */
-function RefundForm({ lead, excess, dealCancelled = false, onSaved }) {
-  const [form, setForm] = useState({ amount: "", paymentMode: "Cash", date: todayISO(), reference: "", narration: "" });
+function RefundForm({ lead, excess, dealCancelled = false, financeDos = [], onSaved }) {
+  const [form, setForm] = useState({ amount: "", paymentMode: "Cash", date: todayISO(), reference: "", narration: "", financeFileNumber: "" });
   const [busy, setBusy] = useState(false);
   const [chequeId, setChequeId] = useState("");
+  const dos = dealCancelled ? (financeDos || []).filter((d) => Number(d.reversible) > 0.01) : [];
+  const modes = dos.length ? ["Cash", "UPI", "Cheque", "NEFT", "DO reverse"] : ["Cash", "UPI", "Cheque", "NEFT"];
+  const doMode = form.paymentMode === "DO reverse";
+  const selectedDo = dos.find((d) => d.financeFileNumber === form.financeFileNumber) || (dos.length === 1 ? dos[0] : null);
+  const cap = doMode ? Math.min(excess, Number(selectedDo?.reversible || 0)) : excess;
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  const onMode = (e) => {
+    const paymentMode = e.target.value;
+    setForm((f) => ({
+      ...f,
+      paymentMode,
+      financeFileNumber: paymentMode === "DO reverse" && dos.length === 1 ? dos[0].financeFileNumber : f.financeFileNumber,
+      amount: paymentMode === "DO reverse" && dos.length === 1 ? String(dos[0].reversible) : f.amount,
+    }));
+  };
   const submit = async () => {
-    if (!form.amount || +form.amount <= 0) return toast.error("Enter a valid refund amount");
-    if (+form.amount > excess + 0.01) return toast.error(`Only ${inr(excess)} is available to refund`);
+    if (!form.amount || +form.amount <= 0) return toast.error(doMode ? "Enter a DO reverse amount" : "Enter a valid refund amount");
+    if (+form.amount > cap + 0.01) return toast.error(doMode ? `Only ${inr(cap)} of the DO can be reversed` : `Only ${inr(excess)} is available to refund`);
     if (!form.date) return toast.error("Refund date is required");
     if (form.paymentMode === "Cheque" && !chequeId) return toast.error("Photograph the refund cheque first");
+    if (doMode && dos.length > 1 && !form.financeFileNumber) return toast.error("Choose the finance file whose DO is being reversed");
     setBusy(true);
     try {
-      await post(`/leads/${lead.leadId}/refund`, { ...form, amount: +form.amount, documentId: chequeId });
-      toast.success(`Refund recorded · ${inr(+form.amount)}`);
-      setForm({ amount: "", paymentMode: "Cash", date: todayISO(), reference: "", narration: "" });
+      await post(`/leads/${lead.leadId}/refund`, {
+        ...form,
+        amount: +form.amount,
+        documentId: chequeId,
+        financeFileNumber: doMode ? (form.financeFileNumber || selectedDo?.financeFileNumber || "") : "",
+      });
+      toast.success(doMode ? `DO reverse recorded · ${inr(+form.amount)}` : `Refund recorded · ${inr(+form.amount)}`);
+      setForm({ amount: "", paymentMode: "Cash", date: todayISO(), reference: "", narration: "", financeFileNumber: "" });
       setChequeId("");
       onSaved();
     } catch (e) {
-      toast.error(apiErrorMessage(e, "Refund failed"));
+      toast.error(apiErrorMessage(e, doMode ? "DO reverse failed" : "Refund failed"));
     } finally { setBusy(false); }
   };
   return (
     <div className="mt-4 pt-4 border-t border-amber-200">
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
-        <Field label={amountLabel("Refund (₹)", form.amount)}>
-          <Input data-testid="refund-amount" type="number" value={form.amount} onChange={set("amount")} placeholder={String(excess)} />
+        <Field label={amountLabel(doMode ? "DO reverse (₹)" : "Refund (₹)", form.amount)}>
+          <Input data-testid="refund-amount" type="number" value={form.amount} onChange={set("amount")} placeholder={String(cap || excess)} />
         </Field>
         <Field label="Date"><Input data-testid="refund-date" type="date" value={form.date} onChange={set("date")} /></Field>
         <Field label="Mode">
-          <Select data-testid="refund-mode" value={form.paymentMode} onChange={set("paymentMode")}>
-            {["Cash", "UPI", "Cheque", "NEFT"].map((m) => <option key={m}>{m}</option>)}
+          <Select data-testid="refund-mode" value={form.paymentMode} onChange={onMode}>
+            {modes.map((m) => <option key={m}>{m}</option>)}
           </Select>
         </Field>
-        <Field label="Reference / UTR"><Input value={form.reference} onChange={set("reference")} /></Field>
+        <Field label={doMode ? "DO reverse reference" : "Reference / UTR"}><Input data-testid="refund-reference" value={form.reference} onChange={set("reference")} /></Field>
         <Button data-testid="refund-btn" onClick={submit} disabled={busy}>
           <ArrowRightLeft size={15} />
-          {busy ? "Refunding…" : dealCancelled ? "Refund Customer" : "Refund Excess"}
+          {busy ? (doMode ? "Reversing…" : "Refunding…") : doMode ? "Record DO reverse" : dealCancelled ? "Refund Customer" : "Refund Excess"}
         </Button>
       </div>
+      {doMode && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
+          <Field label="Finance file">
+            <Select data-testid="refund-do-file" value={form.financeFileNumber || selectedDo?.financeFileNumber || ""} onChange={set("financeFileNumber")}>
+              {dos.length !== 1 && <option value="">Choose finance file</option>}
+              {dos.map((d) => (
+                <option key={d.financeFileNumber} value={d.financeFileNumber}>
+                  {d.financeFileNumber} · {d.financer || "Financer"} · {inr(d.reversible)}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <div className="text-xs text-ink-soft self-end pb-2" data-testid="refund-do-note">
+            {selectedDo
+              ? `${selectedDo.financer || "Financer"} · ${selectedDo.financeFileNumber}. This records the DO reverse. It does not pay the customer.`
+              : "Choose the finance file the DO was recorded on."}
+          </div>
+        </div>
+      )}
       {form.paymentMode === "Cheque" && (
         <div className="mt-3">
           <RefundChequePick leadId={lead.leadId} documentId={chequeId} onUploaded={setChequeId} />
