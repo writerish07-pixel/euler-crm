@@ -191,6 +191,61 @@ def test_stage_days_count_from_the_previous_stage_not_from_today():
     assert oem_claims.stage_progress(tl)["stageDays"] == 10
 
 
+def test_desk_days_start_from_an_ist_approval_stamp():
+    """Coulson sometimes writes the RM completion as an IST wall clock."""
+    now = datetime(2026, 12, 12, 13, 0, tzinfo=oem_claims.IST)
+    tl = journey("n1", "AF-122-CL2627194")["timeline"]
+    tl["creation"]["date"] = "2026-11-27 08:08:00"
+    tl["rm_approval"] = {
+        "status": "COMPLETED", "date": "2 Dec 2026 12:11:00",
+        "performed_by": "Siddhartha Sharma (RM)", "remarks": "",
+    }
+    tl["dealer_development_department_approval"] = {
+        "status": "IN_REVIEW", "date": None, "performed_by": None, "remarks": None,
+    }
+    prog = oem_claims.stage_progress(tl, now=now)
+    assert prog["stageKey"] == "dealer_development_department_approval"
+    assert prog["stageSince"].startswith("2026-12-02")
+    assert prog["stageDays"] == 10
+
+
+def test_register_clock_ticks_without_another_sync():
+    now = datetime(2026, 12, 12, 13, 0, tzinfo=oem_claims.IST)
+    row = oem_claims.refresh_claim_clocks({
+        "status": "Dealer Development Department Approval Pending",
+        "stageSince": "2026-12-02T12:11:00+0530",
+        "stageDays": 0,
+        "createdAt": "2026-11-27T13:38:00+0530",
+        "createdDate": "2026-11-27",
+    }, now=now)
+    assert row["stageDays"] == 10
+    assert row["stageSinceDate"] == "2026-12-02"
+    assert row["stageOverdue"] is False
+    late = oem_claims.refresh_claim_clocks({
+        "status": "Dealer Development Department Approval Pending",
+        "stageSince": "2026-11-20T12:11:00+0530",
+        "stageDays": 0,
+    }, now=now)
+    assert late["stageDays"] == 22
+    assert late["stageOverdue"] is True
+
+
+def test_rejection_date_comes_from_the_rejected_rung():
+    tl = journey("n1", "AF-999-CL0009")["timeline"]
+    tl["rm_approval"] = {
+        "status": "REJECTED", "date": "2026-12-04 06:30:00",
+        "performed_by": "Siddhartha Sharma (RM)", "remarks": "Docs short",
+    }
+    doc = oem_claims.merge_detail(
+        oem_claims.claim_doc_from_row(list_row("n9", "AF-999-CL0009", status="Rejected")),
+        {"timeline": tl, "header": {}, "line_items": []},
+    )
+    assert doc["rejectedDate"] == "2026-12-04"
+    assert doc["rejectedBy"] == "Siddhartha Sharma (RM)"
+    assert doc["rejectedStage"] == "RM Approval"
+    assert doc["stageTimeline"]["rm_approval"]["status"] == "REJECTED"
+
+
 def test_a_finished_ladder_reports_the_last_stage():
     tl = journey("n1", "AF-999-CL0001")["timeline"]
     for key, _ in oem_claims.CLAIM_STAGES:
@@ -238,8 +293,10 @@ def test_needs_detail_only_when_something_could_have_changed():
     fetched = {"detailFetchedAt": "x", "docsCheckedAt": "x",
                "lineItems": [{"chassis": CHASSIS, "documentCount": 1}],
                "detailStatusAtFetch": "RM Approval Pending", "detailAmountAtFetch": 0.0,
-               "status": "RM Approval Pending"}
+               "status": "RM Approval Pending",
+               "stageTimeline": {"creation": {"status": "COMPLETED"}}}
     assert oem_claims.needs_detail(fetched, row) is False
+    assert oem_claims.needs_detail({k: v for k, v in fetched.items() if k != "stageTimeline"}, row) is True
     moved = oem_claims.claim_doc_from_row(
         list_row("n1", "AF-999-CL0001", status="Sales Department Approval Pending"))
     assert oem_claims.needs_detail(fetched, moved) is True
@@ -263,7 +320,7 @@ def test_needs_detail_keeps_asking_open_claims_with_no_item_docs():
                   "detailStatusAtFetch": "RM Approval Pending", "detailAmountAtFetch": 0.0,
                   "status": "RM Approval Pending"}
     assert oem_claims.needs_detail(open_empty, row) is True
-    settled = {**open_empty, "status": "Settled"}
+    settled = {**open_empty, "status": "Settled", "stageTimeline": {"creation": {"status": "COMPLETED"}}}
     assert oem_claims.needs_detail(settled, row) is False
 
 
@@ -277,7 +334,8 @@ def test_needs_detail_keeps_asking_until_every_line_has_its_own_doc():
                    {"chassis": CHASSIS, "documentCount": 0},
                ],
                "detailStatusAtFetch": "RM Approval Pending", "detailAmountAtFetch": 0.0,
-               "status": "RM Approval Pending"}
+               "status": "RM Approval Pending",
+               "stageTimeline": {"creation": {"status": "COMPLETED"}}}
     assert oem_claims.needs_detail(partial, row) is True
     complete = {**partial, "lineItems": [
         {"chassis": CHASSIS, "documentCount": 1},
@@ -332,6 +390,7 @@ def test_needs_detail_when_an_invoice_only_claim_has_not_been_checked_for_chassi
         "lineItems": [{"chassis": "", "sourceInvoiceNumber": INVOICE, "documentCount": 1}],
         "detailStatusAtFetch": "RM Approval Pending", "detailAmountAtFetch": 0.0,
         "status": "RM Approval Pending",
+        "stageTimeline": {"creation": {"status": "COMPLETED"}},
     }
     assert oem_claims.needs_detail(invoice_only, row) is True
     checked = {**invoice_only, "chassisCheckedAt": "x"}
@@ -345,6 +404,7 @@ def test_needs_detail_when_the_in_query_tick_flips():
         "lineItems": [{"chassis": CHASSIS, "documentCount": 1, "status": "In Review"}],
         "detailStatusAtFetch": "RM Approval Pending", "detailAmountAtFetch": 0.0,
         "status": "RM Approval Pending",
+        "stageTimeline": {"creation": {"status": "COMPLETED"}},
     }
     asking = oem_claims.claim_doc_from_row(
         {**list_row("n1", "AF-999-CL0001"), "has_in_query": True})

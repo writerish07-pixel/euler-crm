@@ -62,10 +62,16 @@ jest.mock("../lib/api", () => ({
     if (url === "/oem-claims") {
       return Promise.resolve([{
         claimNumber: "DN9",
-        status: "Submitted",
+        status: "Dealer Development Department Approval Pending",
         claimedAmount: 8000,
         approvedAmount: 0,
-        lineItems: [{ lineId: "L1", description: "No vehicle", leadIds: [] }],
+        createdDate: "2026-11-27",
+        createdAt: "2026-11-27T13:38:00+0530",
+        stageLabel: "Dealer Development Approval",
+        stageDays: 10,
+        stageSinceDate: "2026-12-02",
+        stageOverdue: false,
+        lineItems: [{ lineId: "L1", description: "No vehicle", chassis: "MD9TRAIL01", leadIds: [] }],
         leadIds: [],
         linkedLineCount: 0,
         registerMatch: { state: "unknown_lead" },
@@ -112,6 +118,15 @@ test("jobs open the unfiled claim and the old screens stay one click away", asyn
   });
   await act(async () => { await Promise.resolve(); });
   expect(el.textContent).toContain("Sita");
+  const eulerTab = el.querySelector("[data-testid='claims-desk-tab-euler']");
+  await act(async () => {
+    eulerTab.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await act(async () => { await Promise.resolve(); });
+  expect(el.querySelector("[data-testid='oem-chassis-trail']")).toBeTruthy();
+  expect(el.textContent).toContain("MD9TRAIL01");
+  expect(el.textContent).toContain("10d under Dealer Development Approval");
+  expect(el.textContent).toContain("since");
   await act(async () => { root.unmount(); });
   el.remove();
 });

@@ -49,9 +49,39 @@ function claimStatusTone(status) {
 }
 
 function stageTone(days) {
-  if (days >= 14) return "text-rose-600 font-semibold";
+  if (days > 15) return "text-rose-600 font-semibold";
   if (days >= 7) return "text-amber-700 font-semibold";
   return "text-ink-soft";
+}
+
+function eulerChassis(row) {
+  const found = rowLineItems(row).flatMap((li) => lineChassisList(li))
+    .map((c) => String(c || "").trim().toUpperCase())
+    .filter(Boolean);
+  return found[0] || "";
+}
+
+function groupEulerByChassis(rows) {
+  const groups = [];
+  const index = new Map();
+  for (const row of rows) {
+    const chassis = eulerChassis(row) || "No chassis";
+    let group = index.get(chassis);
+    if (!group) {
+      group = { chassis, claims: [] };
+      index.set(chassis, group);
+      groups.push(group);
+    }
+    group.claims.push(row);
+  }
+  for (const group of groups) {
+    group.claims.sort((a, b) => String(a.createdAt || a.createdDate || "").localeCompare(String(b.createdAt || b.createdDate || "")));
+  }
+  groups.sort((a, b) => {
+    const hold = (g) => Math.max(0, ...g.claims.map((c) => (c.terminal ? 0 : Number(c.stageDays) || 0)));
+    return hold(b) - hold(a) || a.chassis.localeCompare(b.chassis);
+  });
+  return groups;
 }
 
 function Chip({ active, onClick, testId, children }) {
@@ -91,6 +121,8 @@ export default function ClaimsDesk() {
   const [manual, setManual] = useState(false);
   const [leads, setLeads] = useState([]);
   const [syncing, setSyncing] = useState(false);
+  const [groupByChassis, setGroupByChassis] = useState(true);
+  const [overdueOnly, setOverdueOnly] = useState(false);
 
   const job = params.get("job") || "";
   const leadFilter = params.get("leadId") || "";
@@ -150,7 +182,8 @@ export default function ClaimsDesk() {
     status, unlinked, missingDoc, registerMatch, match: schemeMatch,
   };
   const schemeRows = scheme.filter((row) => schemeRowVisible(row, scope));
-  const eulerRows = euler.filter((row) => eulerRowVisible(row, scope));
+  const eulerRows = euler.filter((row) => eulerRowVisible(row, scope) && (!overdueOnly || row.stageOverdue));
+  const chassisGroups = groupByChassis ? groupEulerByChassis(eulerRows) : [];
 
   const schemeScoped = scheme.filter((row) => !leadFilter || row.leadId === leadFilter);
   const notClaimed = schemeScoped.filter((row) => schemeClaimJob(row) === "not_claimed");
@@ -436,6 +469,10 @@ export default function ClaimsDesk() {
               <div key={r.claimNumber} className="rounded-lg border border-rose-200 bg-rose-50/60 px-3 py-2 text-xs">
                 <span className="font-mono font-semibold text-rose-800">{r.claimNumber}</span>
                 <span className="text-ink-soft ml-2">{inr(r.claimedAmount)}</span>
+                {r.rejectedDate
+                  ? <span className="text-rose-800 ml-2">Rejected {fmtDate(r.rejectedDate)}</span>
+                  : <span className="text-ink-faint ml-2">Rejection date not on the journey yet</span>}
+                {r.rejectedBy ? <span className="text-ink-faint ml-1">by {r.rejectedBy}</span> : null}
                 {r.resubmittedBy
                   ? <Badge tone="bg-sky-50 text-sky-700 ring-sky-600/20">Refiled as {r.resubmittedBy}</Badge>
                   : r.needsResubmission
@@ -486,6 +523,14 @@ export default function ClaimsDesk() {
                 onClick={() => setMissingDoc((v) => !v)}>
                 <FileText size={16} /> No document
               </Button>
+              <Button type="button" variant={groupByChassis ? "primary" : "secondary"} data-testid="oem-group-chassis"
+                onClick={() => setGroupByChassis((v) => !v)}>
+                Group by chassis
+              </Button>
+              <Button type="button" variant={overdueOnly ? "primary" : "secondary"} data-testid="oem-overdue-filter"
+                onClick={() => setOverdueOnly((v) => !v)}>
+                Over 15 days at a desk
+              </Button>
             </>
           ) : null}
         </div>
@@ -529,6 +574,54 @@ export default function ClaimsDesk() {
         />
       ) : null}
 
+      {showEuler && groupByChassis ? (
+        <div className="space-y-3 mb-4" data-testid="oem-chassis-trail">
+          {chassisGroups.length === 0 ? (
+            <p className="text-sm text-ink-faint">{loading ? "Loading…" : "No chassis trail matches this filter."}</p>
+          ) : chassisGroups.map((group) => (
+            <Card key={group.chassis} className="p-4" data-testid={`oem-chassis-${group.chassis}`}>
+              <div className="flex flex-wrap items-baseline justify-between gap-2 mb-2">
+                <div className="font-mono font-semibold text-ink">{group.chassis}</div>
+                <div className="text-xs text-ink-faint">{group.claims.length} claim{group.claims.length === 1 ? "" : "s"}</div>
+              </div>
+              <div className="space-y-2">
+                {group.claims.map((r) => (
+                  <button
+                    key={r.claimNumber}
+                    type="button"
+                    className="w-full text-left rounded-lg border border-line px-3 py-2"
+                    onClick={() => setSelected(r)}
+                  >
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <span className="font-mono font-semibold text-cobalt">{r.claimNumber}</span>
+                      <Badge>{r.status}</Badge>
+                      <span className="text-xs text-ink-faint">Raised {fmtDate(r.createdDate)}</span>
+                      {r.status === "Rejected" ? (
+                        <span className="text-xs text-rose-700">
+                          {r.rejectedDate ? `Rejected ${fmtDate(r.rejectedDate)}` : "Rejected · date not on journey"}
+                          {r.rejectedBy ? ` by ${r.rejectedBy}` : ""}
+                        </span>
+                      ) : null}
+                    </div>
+                    {!r.terminal && r.stageLabel ? (
+                      <div className={`text-xs mt-1 ${stageTone(r.stageDays)}`}>
+                        {r.stageDays}d under {r.stageLabel}
+                        {r.stageSinceDate ? ` since ${fmtDate(r.stageSinceDate)}` : ""}
+                        {r.stageOverdue ? " · past the 15-day limit" : ""}
+                      </div>
+                    ) : null}
+                    <div className="text-xs text-ink-soft mt-1">
+                      Claimed {inr(r.claimedAmount)} · Approved {inr(r.approvedAmount)}
+                      {r.registerMatch?.resubmittedBy ? ` · refiled as ${r.registerMatch.resubmittedBy}` : ""}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </Card>
+          ))}
+        </div>
+      ) : null}
+
       {showEuler ? (
         <Table
           rowKey="claimNumber"
@@ -567,7 +660,14 @@ export default function ClaimsDesk() {
                   <Badge tone={match.tone}>{r.status || match.label}</Badge>
                   <Badge tone={match.tone}>{match.label}</Badge>
                   {!r.terminal && r.stageLabel ? (
-                    <span className={`text-xs ${stageTone(r.stageDays)}`}>{r.stageDays}d at {r.stageLabel}</span>
+                    <span className={`text-xs ${stageTone(r.stageDays)}`}>
+                      {r.stageDays}d at {r.stageLabel}
+                      {r.stageSinceDate ? ` · since ${fmtDate(r.stageSinceDate)}` : ""}
+                      {r.stageOverdue ? " · over 15 days" : ""}
+                    </span>
+                  ) : null}
+                  {r.status === "Rejected" && r.rejectedDate ? (
+                    <span className="text-xs text-rose-700">Rejected {fmtDate(r.rejectedDate)}</span>
                   ) : null}
                   {r.hasInQuery ? <QueryMark on remark={r.queryRemark} /> : null}
                 </div>
@@ -726,6 +826,8 @@ function EulerDetail({ row, onMatch, onDone, onClose }) {
         {row.status || "Open"}. Claimed {inr(row.claimedAmount)}. Approved {inr(row.approvedAmount)}.
         {!row.terminal && row.claimAgeingDays ? ` ${row.claimAgeingDays}d old.` : ""}
         {row.createdDate ? ` Raised ${fmtDate(row.createdDate)}.` : ""}
+        {!row.terminal && row.stageLabel ? ` ${row.stageDays || 0}d at ${row.stageLabel}${row.stageSinceDate ? ` since ${fmtDate(row.stageSinceDate)}` : ""}.` : ""}
+        {row.status === "Rejected" && row.rejectedDate ? ` Rejected ${fmtDate(row.rejectedDate)}${row.rejectedBy ? ` by ${row.rejectedBy}` : ""}.` : ""}
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <Badge tone={match.tone}>{match.label}</Badge>

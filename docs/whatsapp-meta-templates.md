@@ -269,6 +269,10 @@ Open the Euler CRM app to view these records.
 
 > {{5}} carries the target inline when one is set on the staff master, and just
 > the count when it is not — a single variable either way.
+> The number in {{5}} is now OEM tax invoices billed this month, not Mark
+> Delivered. The approved Meta body still says "Deliveries completed" until the
+> template is resubmitted with "OEM billed this month". Session fallback text
+> already says OEM billed.
 
 ---
 
@@ -298,8 +302,11 @@ Open the Euler CRM app for the executive-wise records.
 | {{1}} | Statement date | 2026-08-27 |
 | {{2}} | Bookings today | 4 |
 | {{3}} | Bookings MTD | 37 |
-| {{4}} | Deliveries today | 3 |
-| {{5}} | Deliveries MTD | 29 |
+| {{4}} | OEM billed today | 3 |
+| {{5}} | OEM billed MTD | 29 |
+
+> {{4}} and {{5}} are OEM billing counts. The approved body still reads
+> "Deliveries completed" until the template is resubmitted.
 
 > **No money in this template, by design.** Revenue, customer outstanding and
 > finance amounts are owner-only; `/api/reports/daily/manager` strips them

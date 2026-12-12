@@ -3,7 +3,7 @@ import { RefreshCcw } from "lucide-react";
 import { toast } from "sonner";
 import { get, post, apiErrorMessage } from "../lib/api";
 import { fmtDate, oemSyncToast } from "../lib/format";
-import { PageHeader, Table, Badge, Button, Card } from "../components/ui";
+import { PageHeader, Table, Badge, Button, Card, Input } from "../components/ui";
 import PeriodBar from "../components/PeriodBar";
 import ReportActions from "../components/ReportActions";
 import { useLeadDrawer, LeadLink } from "../components/LeadLink";
@@ -41,6 +41,7 @@ export default function OemBilling() {
   const period = usePeriodState(thisMonth(), thisYear());
   const [tab, setTab] = useState("");
   const [day, setDay] = useState("");
+  const [q, setQ] = useState("");
   const [payload, setPayload] = useState({ rows: [], counts: {}, byDate: [], soldCount: 0, repair: {} });
   const [loadError, setLoadError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -175,11 +176,20 @@ export default function OemBilling() {
   const pairsByStub = Object.fromEntries(
     (repair.pairs || []).filter((p) => p?.stub?.leadId).map((p) => [p.stub.leadId, p]),
   );
+  const needle = q.trim().toLowerCase();
   const rows = (payload.rows || []).filter((r) => {
     if (tab && r.bucket !== tab) return false;
-    if (!day) return true;
-    const sold = r.undated ? "undated" : String(r.soldDate || "").slice(0, 10);
-    return sold === day;
+    if (day) {
+      const sold = r.undated ? "undated" : String(r.soldDate || "").slice(0, 10);
+      if (sold !== day) return false;
+    }
+    if (!needle) return true;
+    const hay = [
+      r.customerName, r.mobile, r.chassis, r.invoiceNumber, r.leadId,
+      r.model, r.variant, r.motorNumber, r.batteryNumber, r.crmStatus,
+      r.crmModel, r.crmVariant,
+    ].map((v) => String(v || "").toLowerCase()).join(" ");
+    return hay.includes(needle);
   });
   const emptyBecauseError = Boolean(loadError) && !(payload.soldCount || (payload.rows || []).length);
 
@@ -203,6 +213,26 @@ export default function OemBilling() {
         </div>}
       />
       <PeriodBar month={period.month} year={period.year} onChange={(next) => { setDay(""); period.onChange(next); }} />
+      <form
+        className="flex flex-wrap items-center gap-2 mb-4"
+        onSubmit={(e) => e.preventDefault()}
+      >
+        <Input
+          data-testid="oem-billing-search"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder="Name / mobile / chassis / invoice / lead"
+          className="max-w-sm"
+        />
+        {q ? (
+          <Button type="button" variant="secondary" data-testid="oem-billing-search-clear" onClick={() => setQ("")}>
+            Clear search
+          </Button>
+        ) : null}
+        <span className="text-xs text-ink-faint" data-testid="oem-billing-search-count">
+          {rows.length} shown
+        </span>
+      </form>
       {byDate.length > 0 && (
         <div className="flex flex-wrap gap-1.5 mb-4" data-testid="oem-bill-by-date">
           <button

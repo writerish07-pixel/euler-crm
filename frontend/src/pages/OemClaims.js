@@ -26,9 +26,39 @@ const tone = (s) => STATUS_TONE[s] || "bg-amber-50 text-amber-800 ring-amber-600
 // Days a single desk has been holding the claim. Colour is the whole point:
 // a week is a nudge, a fortnight is a phone call.
 function stageTone(days) {
-  if (days >= 14) return "text-rose-600 font-semibold";
+  if (days > 15) return "text-rose-600 font-semibold";
   if (days >= 7) return "text-amber-700 font-semibold";
   return "text-ink-soft";
+}
+
+function rowChassis(r) {
+  const fromLines = rowLineItems(r).flatMap((li) => lineChassisList(li));
+  const direct = String(r.chassis || "").trim();
+  const found = [...fromLines, direct].map((c) => String(c || "").trim().toUpperCase()).filter(Boolean);
+  return found[0] || "";
+}
+
+function groupClaimsByChassis(rows) {
+  const groups = [];
+  const index = new Map();
+  for (const r of rows) {
+    const chassis = rowChassis(r) || "No chassis";
+    let g = index.get(chassis);
+    if (!g) {
+      g = { chassis, claims: [] };
+      index.set(chassis, g);
+      groups.push(g);
+    }
+    g.claims.push(r);
+  }
+  for (const g of groups) {
+    g.claims.sort((a, b) => String(a.createdAt || a.createdDate || "").localeCompare(String(b.createdAt || b.createdDate || "")));
+  }
+  groups.sort((a, b) => {
+    const hold = (g) => Math.max(0, ...g.claims.map((c) => (c.terminal ? 0 : Number(c.stageDays) || 0)));
+    return hold(b) - hold(a) || a.chassis.localeCompare(b.chassis);
+  });
+  return groups;
 }
 
 export default function OemClaims({ missingVehicleOnly = false }) {
@@ -44,6 +74,8 @@ export default function OemClaims({ missingVehicleOnly = false }) {
   const [q, setQ] = useState(params.get("q") || "");
   const [syncing, setSyncing] = useState(false);
   const [matchRow, setMatchRow] = useState(null);
+  const [groupByChassis, setGroupByChassis] = useState(true);
+  const [overdueOnly, setOverdueOnly] = useState(false);
 
   const chassis = params.get("chassis") || "";
   const invoice = params.get("invoice") || "";
@@ -124,9 +156,10 @@ export default function OemClaims({ missingVehicleOnly = false }) {
     .reduce((s, b) => s + (b.count || 0), 0);
   const joinActive = Boolean(chassis || invoice || leadId || qParam);
 
-  const visibleRows = matchFilter
+  const visibleRows = (matchFilter
     ? rows.filter((r) => (r.registerMatch?.state || "") === matchFilter)
-    : rows;
+    : rows).filter((r) => !overdueOnly || r.stageOverdue);
+  const chassisGroups = groupByChassis ? groupClaimsByChassis(visibleRows) : [];
   const matchCounts = rows.reduce((acc, r) => {
     const s = r.registerMatch?.state;
     if (s) acc[s] = (acc[s] || 0) + 1;
@@ -270,6 +303,10 @@ export default function OemClaims({ missingVehicleOnly = false }) {
                 <div className="flex items-center gap-2">
                   <span className="font-mono font-semibold text-rose-800">{r.claimNumber}</span>
                   <span className="text-ink-soft">{inr(r.claimedAmount)}</span>
+                  {r.rejectedDate
+                    ? <span className="text-rose-800">Rejected {fmtDate(r.rejectedDate)}</span>
+                    : <span className="text-ink-faint">Rejection date not on the journey yet</span>}
+                  {r.rejectedBy ? <span className="text-ink-faint">by {r.rejectedBy}</span> : null}
                   {r.resubmittedBy
                     ? <Badge tone="bg-sky-50 text-sky-700 ring-sky-600/20">Refiled as {r.resubmittedBy}</Badge>
                     : r.needsResubmission
@@ -351,6 +388,16 @@ export default function OemClaims({ missingVehicleOnly = false }) {
           onClick={() => setMissingDoc((v) => !v)}>
           <FileText size={16} /> No document
         </Button>
+        <Button type="button" variant={groupByChassis ? "primary" : "secondary"}
+          data-testid="oem-group-chassis"
+          onClick={() => setGroupByChassis((v) => !v)}>
+          Group by chassis
+        </Button>
+        <Button type="button" variant={overdueOnly ? "primary" : "secondary"}
+          data-testid="oem-overdue-filter"
+          onClick={() => setOverdueOnly((v) => !v)}>
+          Over 15 days at a desk
+        </Button>
         <Button type="button" variant={inQuery ? "primary" : "secondary"}
           data-testid="oem-in-query-filter"
           onClick={() => setInQuery((v) => !v)}>
@@ -358,6 +405,48 @@ export default function OemClaims({ missingVehicleOnly = false }) {
         </Button>
       </form>
 
+      {groupByChassis && (
+        <div className="space-y-3 mb-6" data-testid="oem-chassis-trail">
+          {chassisGroups.length === 0 ? (
+            <p className="text-sm text-ink-faint">No chassis trail matches this filter.</p>
+          ) : chassisGroups.map((g) => (
+            <Card key={g.chassis} className="p-4" data-testid={`oem-chassis-${g.chassis}`}>
+              <div className="flex flex-wrap items-baseline justify-between gap-2 mb-2">
+                <div className="font-mono font-semibold text-ink">{g.chassis}</div>
+                <div className="text-xs text-ink-faint">{g.claims.length} claim{g.claims.length === 1 ? "" : "s"}</div>
+              </div>
+              <div className="space-y-2">
+                {g.claims.map((r) => (
+                  <div key={r.claimNumber} className="rounded-lg border border-line px-3 py-2 text-sm">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-semibold text-cobalt">{r.claimNumber}</span>
+                      <Badge tone={tone(r.status)}>{r.status}</Badge>
+                      <span className="text-xs text-ink-faint">Raised {fmtDate(r.createdDate)}</span>
+                      {r.status === "Rejected" ? (
+                        <span className="text-xs text-rose-700">
+                          {r.rejectedDate ? `Rejected ${fmtDate(r.rejectedDate)}` : "Rejected · date not on journey"}
+                          {r.rejectedBy ? ` by ${r.rejectedBy}` : ""}
+                        </span>
+                      ) : null}
+                    </div>
+                    {!r.terminal && r.stageLabel ? (
+                      <div className={`text-xs mt-1 ${stageTone(r.stageDays)}`}>
+                        {r.stageDays}d under {r.stageLabel}
+                        {r.stageSinceDate ? ` since ${fmtDate(r.stageSinceDate)}` : ""}
+                        {r.stageOverdue ? " · past the 15-day limit" : ""}
+                      </div>
+                    ) : null}
+                    <div className="text-xs text-ink-soft mt-1">
+                      Claimed {inr(r.claimedAmount)} · Approved {inr(r.approvedAmount)}
+                      {r.registerMatch?.resubmittedBy ? ` · refiled as ${r.registerMatch.resubmittedBy}` : ""}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          ))}
+        </div>
+      )}
       <Table
         rowKey="claimNumber"
         rowClassName={(r) => registerMatchOf(r).row}
@@ -392,8 +481,13 @@ export default function OemClaims({ missingVehicleOnly = false }) {
               {!r.terminal && r.stageLabel && (
                 <span className={`text-xs ${stageTone(r.stageDays)}`}>
                   {r.stageDays}d at {r.stageLabel}
+                  {r.stageSinceDate ? ` · since ${fmtDate(r.stageSinceDate)}` : ""}
+                  {r.stageOverdue ? " · over 15 days" : ""}
                 </span>
               )}
+              {r.status === "Rejected" && r.rejectedDate ? (
+                <span className="text-xs text-rose-700">Rejected {fmtDate(r.rejectedDate)}</span>
+              ) : null}
             </div>
           )},
           { key: "lead", label: "Lead", render: (r) => (

@@ -4064,6 +4064,32 @@ async def _daily_report_data() -> dict:
     bookings_mtd = [l for l in booked if in_month(_booking_date(l))]
     deliveries_today = [l for l in delivered if _delivered_vehicle_count_on_day(l, td)]
     deliveries_mtd = [l for l in delivered if any(in_month(d) for d in _pack_delivery_dates(l))]
+    # WhatsApp EOD reports the OEM tax-invoice count, not Mark Delivered.
+    oem_rows = await oem_sync.list_oem_billing(db, leads)
+    oem_billed_today = 0
+    oem_billed_mtd = 0
+    oem_by_exec = {}
+    seen_chassis = set()
+    for row in oem_rows:
+        chassis = str(row.get("chassis") or "").strip().upper()
+        if chassis and chassis in seen_chassis:
+            continue
+        if chassis:
+            seen_chassis.add(chassis)
+        sold = str(row.get("soldDate") or "").strip()[:10]
+        if not sold or row.get("undated"):
+            continue
+        exec_key = _norm_name(row.get("executive"))
+        if sold == td:
+            oem_billed_today += 1
+            if exec_key:
+                oem_by_exec.setdefault(exec_key, {"today": 0, "mtd": 0})
+                oem_by_exec[exec_key]["today"] += 1
+        if in_month(sold):
+            oem_billed_mtd += 1
+            if exec_key:
+                oem_by_exec.setdefault(exec_key, {"today": 0, "mtd": 0})
+                oem_by_exec[exec_key]["mtd"] += 1
 
     # Revenue = value of what was RETAILED this month (customer payable on MTD
     # deliveries). Not cash collected — that is `collectedMtd` below.
@@ -4101,6 +4127,7 @@ async def _daily_report_data() -> dict:
             "staffId": st.get("staffId"), "name": name,
             "mobile": st.get("mobile", ""), "monthlyTarget": ce.num(st.get("monthlyTarget")),
             "bookingsToday": 0, "bookingsMtd": 0, "deliveriesToday": 0, "deliveriesMtd": 0,
+            "oemBilledToday": 0, "oemBilledMtd": 0,
             "pendingBookings": 0, "pendingCollection": 0.0,
             "followupsDue": 0, "followupsOverdue": 0,
             "cancelledToday": 0, "cancelledMtd": 0, "cancelledTotal": 0,
@@ -4153,7 +4180,11 @@ async def _daily_report_data() -> dict:
     for e in per_exec.values():
         e["pendingCollection"] = ce.round2(e["pendingCollection"])
         tgt = e["monthlyTarget"]
+        billed = oem_by_exec.get(_norm_name(e.get("name"))) or {}
+        e["oemBilledToday"] = int(billed.get("today") or 0)
+        e["oemBilledMtd"] = int(billed.get("mtd") or 0)
         e["attainmentPct"] = round(100.0 * e["deliveriesMtd"] / tgt, 1) if tgt > 0 else None
+        e["oemAttainmentPct"] = round(100.0 * e["oemBilledMtd"] / tgt, 1) if tgt > 0 else None
         # Of everything that reached a decision this month, what share walked away.
         decided = e["bookingsMtd"] + e["cancelledMtd"]
         e["cancelRatePct"] = round(100.0 * e["cancelledMtd"] / decided, 1) if decided else None
@@ -4166,6 +4197,8 @@ async def _daily_report_data() -> dict:
         "bookingsToday": len(bookings_today), "bookingsMtd": len(bookings_mtd),
         "deliveriesToday": sum(_delivered_vehicle_count_on_day(l, td) for l in delivered),
         "deliveriesMtd": sum(1 for l in delivered for d in _pack_delivery_dates(l) if in_month(d)),
+        "oemBilledToday": oem_billed_today,
+        "oemBilledMtd": oem_billed_mtd,
         "cancelledToday": len(cancels_today), "cancelledMtd": len(cancels_mtd),
         "revenueMtd": revenue_mtd, "collectedMtd": collected_mtd,
         "customerOutstanding": customer_outstanding,
@@ -4177,6 +4210,8 @@ async def _daily_report_data() -> dict:
         "attainmentPct": (round(100.0 * sum(
             1 for l in delivered for d in _pack_delivery_dates(l) if in_month(d)
         ) / target_total, 1) if target_total > 0 else None),
+        "oemAttainmentPct": (round(100.0 * oem_billed_mtd / target_total, 1)
+                             if target_total > 0 else None),
         "executives": ranked,
         "topExecutives": ranked[:3],
         "generatedAt": now_iso(),

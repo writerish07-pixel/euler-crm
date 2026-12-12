@@ -310,3 +310,26 @@ test("Not in CRM row can be linked by hand to an open lead found by search", asy
   await act(async () => { root.unmount(); });
   host.remove();
 });
+
+test("OEM billing search keeps the matching invoice", async () => {
+  mockGet.mockImplementation((url) => {
+    if (String(url).includes("/oem-billing")) return Promise.resolve(mockBilling.current);
+    return Promise.resolve({});
+  });
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  await act(async () => { root.render(<OemBilling />); });
+  await act(async () => { await Promise.resolve(); });
+  const box = host.querySelector('[data-testid="oem-billing-search"]');
+  expect(box).toBeTruthy();
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(box, "Created Person");
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(host.textContent).toMatch(/Created Person/);
+  expect(host.textContent).not.toMatch(/Pending Person/);
+  expect(host.querySelector('[data-testid="oem-billing-search-count"]').textContent).toMatch(/1 shown/);
+  await act(async () => { root.unmount(); });
+  host.remove();
+});
