@@ -1237,6 +1237,7 @@ def _blank_exec(name: str) -> dict:
     return {
         "name": name or "Executive", "monthlyTarget": 0,
         "bookingsToday": 0, "bookingsMtd": 0, "deliveriesToday": 0, "deliveriesMtd": 0,
+        "oemBilledToday": 0, "oemBilledMtd": 0,
         "pendingBookings": 0, "pendingCollection": 0,
         "followupsDue": 0, "followupsOverdue": 0, "attainmentPct": None,
     }
@@ -1499,14 +1500,14 @@ async def run_daily_reports(slot: str, today_s: Optional[str] = None,
                 _one_line(today_s),
                 _one_line(e["bookingsToday"]),
                 _one_line(e["bookingsMtd"]),
-                _target_line(e["deliveriesMtd"], e["monthlyTarget"], e.get("attainmentPct")),
+                _target_line(e.get("oemBilledMtd", 0), e["monthlyTarget"], e.get("oemAttainmentPct")),
                 _one_line(e["followupsOverdue"]),
             ], f"EOD {today_s} for {e['name']}", "\n".join([
                 f"Daily activity summary for {e['name']}, dated {today_s}.", "",
                 f"Bookings recorded today: {e['bookingsToday']}",
                 f"Bookings recorded this month: {e['bookingsMtd']}",
-                f"Deliveries completed this month: "
-                f"{_target_line(e['deliveriesMtd'], e['monthlyTarget'], e.get('attainmentPct'))}",
+                f"OEM billed this month: "
+                f"{_target_line(e.get('oemBilledMtd', 0), e['monthlyTarget'], e.get('oemAttainmentPct'))}",
                 f"Follow-ups past their due date: {e['followupsOverdue']}", "",
                 "Open the Euler CRM app to view these records.",
             ]))
@@ -1518,13 +1519,13 @@ async def run_daily_reports(slot: str, today_s: Optional[str] = None,
             await deliver(st, "manager_eod", [
                 _one_line(today_s),
                 _one_line(data["bookingsToday"]), _one_line(data["bookingsMtd"]),
-                _one_line(data["deliveriesToday"]), _one_line(data["deliveriesMtd"]),
+                _one_line(data.get("oemBilledToday", 0)), _one_line(data.get("oemBilledMtd", 0)),
             ], f"Manager EOD {today_s}", "\n".join([
                 f"Daily activity summary for the dealership, dated {today_s}.", "",
                 f"Bookings recorded today: {data['bookingsToday']}",
                 f"Bookings recorded this month: {data['bookingsMtd']}",
-                f"Deliveries completed today: {data['deliveriesToday']}",
-                f"Deliveries completed this month: {data['deliveriesMtd']}", "",
+                f"OEM billed today: {data.get('oemBilledToday', 0)}",
+                f"OEM billed this month: {data.get('oemBilledMtd', 0)}", "",
                 "Open the Euler CRM app for the executive-wise records.",
             ]))
 
@@ -1532,8 +1533,8 @@ async def run_daily_reports(slot: str, today_s: Optional[str] = None,
             await deliver(st, "owner_eod", [
                 _one_line(today_s),
                 _one_line(data["bookingsToday"]), _one_line(data["bookingsMtd"]),
-                _one_line(data["deliveriesToday"]),
-                _target_line(data["deliveriesMtd"], data["targetUnits"], data.get("attainmentPct")),
+                _one_line(data.get("oemBilledToday", 0)),
+                _target_line(data.get("oemBilledMtd", 0), data["targetUnits"], data.get("oemAttainmentPct")),
                 _inr(data["revenueMtd"]),
                 _inr(data["customerOutstanding"]),
                 _one_line(f'{_inr(data["financePendingAmount"])} ({data["financePendingFiles"]} files)'),
@@ -1541,9 +1542,9 @@ async def run_daily_reports(slot: str, today_s: Optional[str] = None,
                 f"Daily account statement for the dealership, dated {today_s}.", "",
                 f"Bookings recorded today: {data['bookingsToday']}",
                 f"Bookings recorded this month: {data['bookingsMtd']}",
-                f"Deliveries completed today: {data['deliveriesToday']}",
-                f"Deliveries completed this month: "
-                f"{_target_line(data['deliveriesMtd'], data['targetUnits'], data.get('attainmentPct'))}",
+                f"OEM billed today: {data.get('oemBilledToday', 0)}",
+                f"OEM billed this month: "
+                f"{_target_line(data.get('oemBilledMtd', 0), data['targetUnits'], data.get('oemAttainmentPct'))}",
                 "",
                 f"Billed value this month: Rs {_inr(data['revenueMtd'])}",
                 f"Amount receivable from customers: Rs {_inr(data['customerOutstanding'])}",

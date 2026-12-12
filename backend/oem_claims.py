@@ -46,6 +46,10 @@ STAGE_LABELS = dict(CLAIM_STAGES)
 
 # A claim in one of these has stopped moving — ageing it further is noise.
 TERMINAL_STATUSES = ("Settled", "Rejected", "Cancelled")
+# No Euler desk may hold a claim longer than this. Days count from the previous
+# stage's completion, which is when the current desk actually received it.
+STAGE_SLA_DAYS = 15
+_REJECTED_STATES = ("REJECTED", "REJECT", "DENIED")
 # Euler has issued the settlement instrument; whether the money landed is a
 # question for the money desk, not something this mirror can answer.
 GENERATED_STATUSES = ("Credit Note Generated", "Sales Invoice Generated")
@@ -152,6 +156,31 @@ def parse_detail_datetime(value):
     return dt.replace(tzinfo=timezone.utc).astimezone(IST)
 
 
+def parse_timeline_datetime(value):
+    """Journey rungs sometimes repeat the list's IST wall clock instead of UTC.
+
+    Prefer the UTC detail form. Fall back to the list form so a completed RM
+    stamp like '2 Dec 2026 12:11:00' still starts the next desk's clock.
+    """
+    return parse_detail_datetime(value) or parse_list_datetime(value)
+
+
+def parse_stored_datetime(value):
+    """ISO written by iso_ist ('+0530') or a raw journey stamp."""
+    s = str(value or "").strip()
+    if not s:
+        return None
+    if re.search(r"[+-]\d{4}$", s):
+        s = s[:-5] + s[-5:-2] + ":" + s[-2:]
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return parse_timeline_datetime(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=IST)
+    return dt
+
+
 def iso_ist(dt):
     return dt.astimezone(IST).strftime("%Y-%m-%dT%H:%M:%S%z") if dt else ""
 
@@ -196,7 +225,7 @@ def stage_progress(timeline, *, now=None):
         if not isinstance(node, dict):
             continue
         state = str(node.get("status") or "").strip().upper()
-        when = parse_detail_datetime(node.get("date"))
+        when = parse_timeline_datetime(node.get("date"))
         if state == "COMPLETED":
             completed += 1
             if when:
@@ -222,6 +251,87 @@ def stage_progress(timeline, *, now=None):
         out["stageLabel"] = STAGE_LABELS[CLAIM_STAGES[-1][0]]
         out["stageState"] = "COMPLETED"
     return out
+
+
+def compact_timeline(timeline):
+    """Keep the ladder stamps so ageing can be recomputed without another pull."""
+    out = {}
+    if not isinstance(timeline, dict):
+        return out
+    for key, _label in CLAIM_STAGES:
+        node = timeline.get(key)
+        if not isinstance(node, dict):
+            continue
+        out[key] = {
+            "status": node.get("status"),
+            "date": node.get("date"),
+            "performed_by": node.get("performed_by"),
+            "remarks": node.get("remarks"),
+        }
+    return out
+
+
+def rejection_from_timeline(timeline):
+    """Exact rejection stamp: the rung Euler marked rejected, not the sync time."""
+    empty = {"rejectedAt": "", "rejectedDate": "", "rejectedBy": "", "rejectedStage": ""}
+    if not isinstance(timeline, dict):
+        return empty
+    for key, label in CLAIM_STAGES:
+        node = timeline.get(key)
+        if not isinstance(node, dict):
+            continue
+        state = str(node.get("status") or "").strip().upper()
+        if state not in _REJECTED_STATES:
+            continue
+        when = parse_timeline_datetime(node.get("date"))
+        return {
+            "rejectedAt": iso_ist(when),
+            "rejectedDate": date_ist(when),
+            "rejectedBy": str(node.get("performed_by") or ""),
+            "rejectedStage": label,
+        }
+    return empty
+
+
+def refresh_claim_clocks(row, *, now=None):
+    """Recompute desk days from the stored stage clock.
+
+    stageDays written at sync time goes stale the next morning. Listing the
+    register has to tick the clock, or a claim RM approved on the 2nd still
+    reads 0 days at Dealer Development on the 12th.
+    """
+    row = dict(row or {})
+    timeline = row.get("stageTimeline")
+    if isinstance(timeline, dict) and timeline:
+        row.update(stage_progress(timeline, now=now))
+        rej = rejection_from_timeline(timeline)
+        if rej.get("rejectedDate") or rej.get("rejectedAt"):
+            row.update(rej)
+    terminal = is_terminal(row.get("status"))
+    row["terminal"] = terminal
+    if not terminal:
+        since = parse_stored_datetime(row.get("stageSince"))
+        if since:
+            row["stageDays"] = days_since(since, now=now)
+        created = parse_stored_datetime(row.get("createdAt"))
+        if not created and row.get("createdDate"):
+            try:
+                created = datetime.strptime(str(row.get("createdDate"))[:10], "%Y-%m-%d").replace(tzinfo=IST)
+            except ValueError:
+                created = None
+        if created:
+            row["claimAgeingDays"] = days_since(created, now=now)
+    else:
+        row["claimAgeingDays"] = 0
+    since_dt = parse_stored_datetime(row.get("stageSince"))
+    row["stageSinceDate"] = date_ist(since_dt)
+    days = _as_int(row.get("stageDays"))
+    row["stageSlaDays"] = STAGE_SLA_DAYS
+    row["stageOverdue"] = (not terminal) and days > STAGE_SLA_DAYS
+    if not row.get("rejectedDate"):
+        row.setdefault("rejectedDate", "")
+        row.setdefault("rejectedAt", "")
+    return row
 
 
 _CHASSIS_FIELD_KEYS = (
@@ -961,7 +1071,12 @@ def merge_detail(doc, detail):
         doc["docsCheckedAt"] = now_iso()
         doc["chassisCheckedAt"] = now_iso()
     if isinstance(detail.get("timeline"), dict):
-        doc.update(stage_progress(detail.get("timeline")))
+        timeline = compact_timeline(detail.get("timeline"))
+        doc["stageTimeline"] = timeline
+        doc.update(stage_progress(timeline))
+        rej = rejection_from_timeline(timeline)
+        if rej.get("rejectedDate") or str(doc.get("status") or "") == "Rejected":
+            doc.update({k: v for k, v in rej.items() if v})
     if header:
         # The header repeats the money in UTC-stamped form; the list row is the
         # display of record, so only fill gaps rather than overwrite.
@@ -1001,6 +1116,12 @@ def needs_detail(existing, row_doc):
     multi-item debit note does not cover the rest.
     """
     if not existing or not existing.get("detailFetchedAt"):
+        return True
+    # Ageing and the rejection date live on the journey. Older mirrors never
+    # stored the ladder, so pull once more and then the register can tick days.
+    if not existing.get("stageTimeline"):
+        return True
+    if str(existing.get("status") or "") == "Rejected" and not existing.get("rejectedDate"):
         return True
     if not _lines_have_vehicle(existing.get("lineItems")):
         return True
@@ -2238,6 +2359,7 @@ async def list_claims(db, *, status="", lead_id="", unlinked=False,
     if q or chassis or invoice:
         rows = [r for r in rows if _claim_matches_query(
             r, q=q, chassis=chassis, invoice=invoice)]
+    rows = [refresh_claim_clocks(r) for r in rows]
     rows.sort(key=lambda r: (r.get("terminal") and 1 or 0, -_as_int(r.get("stageDays")),
                              str(r.get("createdAt") or "")))
     for r in rows:
@@ -2254,8 +2376,9 @@ async def claims_for_lead(db, lead_id):
     async for row in db[CLAIMS_COLLECTION].find({"leadIds": lead_id}):
         row.pop("_id", None)
         mine = [li for li in _line_item_list(row.get("lineItems")) if lead_id in line_lead_ids(li)]
+        refreshed = refresh_claim_clocks(row)
         out.append({
-            **{k: v for k, v in row.items() if k != "lineItems"},
+            **{k: v for k, v in refreshed.items() if k != "lineItems"},
             "lineItems": mine,
             "leadClaimedAmount": round2(sum(_num(li.get("totalAmount")) for li in mine)),
         })
@@ -2339,6 +2462,7 @@ async def claims_summary(db):
     in_query = 0
     async for row in db[CLAIMS_COLLECTION].find({}):
         row.pop("_id", None)
+        row = refresh_claim_clocks(row)
         total += 1
         stamp_document_flag(row)
         if row.get("hasInQuery"):
@@ -2361,6 +2485,8 @@ async def claims_summary(db):
                 "stageLabel": row.get("stageLabel") or status,
                 "stageDays": _as_int(row.get("stageDays")),
                 "claimAgeingDays": _as_int(row.get("claimAgeingDays")),
+                "stageSinceDate": row.get("stageSinceDate") or "",
+                "stageOverdue": bool(row.get("stageOverdue")),
                 "claimedAmount": round2(row.get("claimedAmount")),
                 "leadIds": row.get("leadIds") or [],
             })
@@ -2369,6 +2495,9 @@ async def claims_summary(db):
                 "claimNumber": row.get("claimNumber"),
                 "claimedAmount": round2(row.get("claimedAmount")),
                 "leadIds": row.get("leadIds") or [],
+                "rejectedDate": row.get("rejectedDate") or "",
+                "rejectedBy": row.get("rejectedBy") or "",
+                "rejectedStage": row.get("rejectedStage") or "",
                 "needsResubmission": bool(row.get("needsResubmission")),
                 "resubmittedBy": row.get("resubmittedBy") or "",
                 "lineItems": [{"description": li.get("description"), "leadId": li.get("leadId"),

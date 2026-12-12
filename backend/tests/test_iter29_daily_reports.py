@@ -155,7 +155,7 @@ async def test_owner_report_has_volume_and_money(client):
     assert d["deliveriesToday"] >= 1
     assert d["revenueMtd"] > 0
     for k in ("customerOutstanding", "financePendingAmount", "financePendingFiles",
-              "financeByFinancer", "topExecutives"):
+              "financeByFinancer", "topExecutives", "oemBilledToday", "oemBilledMtd"):
         assert k in d
 
 
