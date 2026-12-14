@@ -8,7 +8,7 @@ import { PageHeader, Table, Badge, Button, Drawer, Field, Input, Select, Card } 
 const ROLES = [
   ["executive", "Executive"], ["team_lead", "Team Leader"], ["TL", "Showroom Admin"],
   ["GM", "Sales GM"], ["ASM", "ASM"], ["RM", "RM"],
-  ["owner", "Owner"], ["accounts", "Accounts"],
+  ["owner", "Owner"], ["accounts", "Accounts"], ["crm", "CRM"],
 ];
 
 const REPORTS = [
@@ -24,7 +24,7 @@ const DEFAULTS = {
   team_lead: ["exec_morning", "exec_eod", "manager_eod"],
   GM: ["manager_eod"],
   ASM: ["manager_eod"], RM: ["manager_eod"],
-  owner: ["owner_eod"], accounts: [],
+  owner: ["owner_eod"], accounts: [], crm: [],
 };
 
 const roleLabel = (r) => (ROLES.find(([k]) => k === r) || [r, r])[1];

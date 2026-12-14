@@ -166,7 +166,7 @@ export default function Settings() {
   };
 
   const STAFF_ROLE_TO_LOGIN = {
-    executive: "executive", TL: "tl", team_lead: "team_lead", GM: "sales_gm", ASM: "asm", RM: "rm", owner: "owner", accounts: "accounts",
+    executive: "executive", TL: "tl", team_lead: "team_lead", GM: "sales_gm", ASM: "asm", RM: "rm", owner: "owner", accounts: "accounts", crm: "crm",
   };
   const pickStaff = (staffId) => {
     const row = staff.find((s) => s.staffId === staffId);
@@ -442,6 +442,7 @@ export default function Settings() {
                       : "bg-blue-50 text-blue-700 ring-blue-600/20";
                 const label = r.role === "sip_accounts" ? "sip_accounts (SIP cash log)"
                   : r.role === "accounts" ? "accounts (Euler CRM)"
+                  : r.role === "crm" ? "CRM"
                     : r.role;
                 return <Badge tone={tone}>{label}</Badge>;
               } },

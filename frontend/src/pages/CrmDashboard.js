@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { MessageCircle, IndianRupee } from "lucide-react";
+import { MessageCircle } from "lucide-react";
 import { toast } from "sonner";
 import { get } from "../lib/api";
-import { compactInr, fmtDate } from "../lib/format";
-import { PageHeader, StatCard, Card, Table, Button, Badge } from "../components/ui";
+import { fmtDate } from "../lib/format";
+import { PageHeader, StatCard, Card, Table, Button } from "../components/ui";
 import CrmLeadPanel from "./CrmLeadPanel";
 
 export default function CrmDashboard() {
@@ -32,11 +32,10 @@ export default function CrmDashboard() {
         actions={<Link to="/whatsapp"><Button>Open WhatsApp</Button></Link>}
       />
       {err ? <p className="text-sm text-ink-soft mb-3">{err}</p> : null}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
+      <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 mb-5">
         <StatCard label="Needs reply" value={d?.needsReply ?? "—"} icon={MessageCircle} />
         <StatCard label="Unread" value={d?.unread ?? "—"} icon={MessageCircle} />
         <StatCard label="My bookings" value={d?.bookingCount ?? "—"} />
-        <StatCard label="Excess on my bookings" value={d ? compactInr(d.excessReceived) : "—"} icon={IndianRupee} />
       </div>
       <Card className="p-4 mb-5">
         <div className="font-heading font-bold text-ink mb-3">Waiting on a reply</div>
@@ -65,12 +64,6 @@ export default function CrmDashboard() {
             { key: "leadId", label: "Lead" },
             { key: "bookingDate", label: "Booked", render: (r) => fmtDate(r.bookingDate) },
             { key: "previousExecutive", label: "Was with", render: (r) => r.previousExecutive || "—" },
-            { key: "customerOutstanding", label: "Outstanding", render: (r) => compactInr(r.customerOutstanding) },
-            { key: "excessReceived", label: "Excess", render: (r) => (
-              Number(r.excessReceived) > 0
-                ? <Badge tone="bg-amber-50 text-amber-800 ring-amber-600/20">{compactInr(r.excessReceived)}</Badge>
-                : "—"
-            ) },
           ]}
         />
       </Card>

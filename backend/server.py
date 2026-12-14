@@ -2507,7 +2507,7 @@ async def _masters_list_values(category):
     return [r["value"] for r in rows]
 
 
-STAFF_ROLES = ["executive", "TL", "team_lead", "GM", "ASM", "RM", "owner", "accounts"]
+STAFF_ROLES = ["executive", "TL", "team_lead", "GM", "ASM", "RM", "owner", "accounts", "crm"]
 # Which daily reports a staff member can receive.
 STAFF_REPORTS = ["exec_morning", "exec_eod", "manager_eod", "owner_eod"]
 DEFAULT_REPORTS_BY_ROLE = {
@@ -2519,6 +2519,7 @@ DEFAULT_REPORTS_BY_ROLE = {
     "RM": ["manager_eod"],
     "owner": ["owner_eod"],
     "accounts": [],
+    "crm": [],
 }
 
 
@@ -4984,8 +4985,8 @@ async def field_dashboard(_field=Depends(field_viewer_only)):
 async def crm_dashboard(user=Depends(current_user)):
     """WhatsApp replies to handle, plus bookings this CRM login converted.
 
-    Excess is shown on those bookings the way an executive sees it. The
-    showroom-wide excess list stays off this desk.
+    The desk shows WhatsApp replies and the bookings this login converted.
+    Executive excess and showroom-wide excess stay off this desk.
     """
     if not _is_crm(user):
         raise HTTPException(403, "CRM desk is for the CRM login.")
@@ -17458,8 +17459,9 @@ async def update_staff(staff_id: str, body: StaffIn, act=Depends(actor)):
     if not data["name"]:
         raise HTTPException(422, "Name is required")
     # lead.executive stores the NAME, so a rename would orphan every lead.
+    # CRM conversions are assigned to the CRM staff name the same way.
     if (data["name"].strip().lower() != str(existing.get("name") or "").strip().lower()
-            and existing.get("role") == "executive"):
+            and existing.get("role") in ("executive", "crm")):
         n = await db.leads.count_documents({"executive": existing.get("name")})
         if n:
             raise HTTPException(
