@@ -16,7 +16,7 @@ const MASTER_LIST_CATEGORIES = [
 ];
 
 export default function Settings() {
-  const { isOwner, user, isOemFinance, isSipAccounts } = useAuth();
+  const { isOwner, user, isOemFinance, isSipAccounts, isCrm } = useAuth();
   const [users, setUsers] = useState([]);
   const [gs, setGs] = useState(null);
   const [form, setForm] = useState({ email: "", password: "", name: "", role: "executive", loginId: "", staffId: "" });
@@ -175,10 +175,11 @@ export default function Settings() {
     setForm((f) => ({ ...f, staffId, name: row.name, role }));
   };
   const addUser = async () => {
-    const outside = form.role === "oem_finance" || form.role === "sip_accounts";
+    const outside = form.role === "oem_finance" || form.role === "sip_accounts" || form.role === "crm";
     if (!outside && !form.name) return toast.error("Pick the person from Staff & Reports so leads match their dashboard");
     if (form.role === "oem_finance" && !form.name) return toast.error("Name is required for the OEM finance login");
     if (form.role === "sip_accounts" && !form.name) return toast.error("Name is required for the SIP Accounts login");
+    if (form.role === "crm" && !form.name) return toast.error("Name is required for a CRM login — bookings are assigned to that name");
     if (!form.password) return toast.error("Password is required");
     if (!form.loginId && !form.email) return toast.error("User ID is required when email is left blank");
     try {
@@ -230,7 +231,12 @@ export default function Settings() {
           SIP Accounts (outside org) can change password here only. Use the SIP cash log for balances and deposits — not the Euler CRM Accounts desk.
         </p>
       )}
-      {!isOemFinance && !isSipAccounts && (
+      {isCrm && (
+        <p className="text-sm text-ink-faint" data-testid="crm-settings-note">
+          CRM can change its own password here. WhatsApp and converted bookings are on the CRM desk.
+        </p>
+      )}
+      {!isOemFinance && !isSipAccounts && !isCrm && (
       <>
       {isOwner && <BotspaceCard />}
       {isOwner && <ExotelCard />}
@@ -361,13 +367,14 @@ export default function Settings() {
             {" "}When someone <b>leaves</b>, use <b>Remove access</b> so they cannot open the app.
             That deletes the login only — terminate them on Staff & Reports to move leads to Showroom Admin.
             {" "}For an <b>OEM Finance</b> or <b>SIP Accounts</b> login type the name — they are outside organisations, not on Staff & Reports.
+            {" "}A <b>CRM</b> login also needs a name. Bookings that login converts are assigned to that name.
             {" "}<b>SIP Accounts</b> is separate from Euler CRM <b>Accounts</b> — they only open the Family SIP cash log.
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end mb-4">
-            <Field label={(form.role === "oem_finance" || form.role === "sip_accounts") ? "Name" : "Name (from Staff)"}>
-              {(form.role === "oem_finance" || form.role === "sip_accounts") ? (
+            <Field label={(form.role === "oem_finance" || form.role === "sip_accounts" || form.role === "crm") ? "Name" : "Name (from Staff)"}>
+              {(form.role === "oem_finance" || form.role === "sip_accounts" || form.role === "crm") ? (
                 <Input data-testid="new-user-name" value={form.name}
-                  placeholder={form.role === "sip_accounts" ? "SIP cash-log contact" : "OEM finance contact"}
+                  placeholder={form.role === "sip_accounts" ? "SIP cash-log contact" : form.role === "crm" ? "CRM desk name" : "OEM finance contact"}
                   onChange={(e) => setForm({ ...form, name: e.target.value, staffId: "" })} />
               ) : staff.filter((s) => String(s.status || "Active").toLowerCase() === "active").length ? (
                 <Select data-testid="new-user-staff" value={form.staffId} onChange={(e) => pickStaff(e.target.value)}>
@@ -393,7 +400,7 @@ export default function Settings() {
               setForm((f) => ({
                 ...f,
                 role,
-                ...((role === "oem_finance" || role === "sip_accounts") ? { staffId: "" } : {}),
+                ...((role === "oem_finance" || role === "sip_accounts" || role === "crm") ? { staffId: "" } : {}),
               }));
             }}>
               <option value="executive">Executive</option>
@@ -406,6 +413,7 @@ export default function Settings() {
               <option value="owner">Owner</option>
               <option value="oem_finance">OEM Finance (read-only, no contacts)</option>
               <option value="sip_accounts">SIP Accounts (outside org · cash log only)</option>
+              <option value="crm">CRM (WhatsApp desk)</option>
             </Select></Field>
             <Button data-testid="add-user-btn" onClick={addUser}><UserPlus size={15} /> Add User</Button>
           </div>

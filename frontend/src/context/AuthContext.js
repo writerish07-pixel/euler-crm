@@ -126,6 +126,8 @@ export function AuthProvider({ children }) {
       canSeeOwnerCommercials: role === "owner",
       isAccounts: role === "accounts",
       isExecutive: role === "executive",
+      // WhatsApp desk. Not sales staff: no lead register, payments desk, or approvals.
+      isCrm: role === "crm",
       isSalesGm: role === "sales_gm",
       isAsm: role === "asm",
       isRm: role === "rm",

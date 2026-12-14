@@ -51,6 +51,7 @@ import SalesGmDashboard from "./pages/SalesGmDashboard";
 import Approvals from "./pages/Approvals";
 import MonthlyRegister from "./pages/MonthlyRegister";
 import SipBalance from "./pages/SipBalance";
+import CrmDashboard from "./pages/CrmDashboard";
 
 function homePath(auth) {
   // The OEM finance desk has exactly one page. Sending it anywhere else would
@@ -64,7 +65,7 @@ function homePath(auth) {
 
 function Protected({ children, ownerOnly, salesOnly, moneyDesk, financeView, fieldOk, fieldOnly, accountsHome, accountsOk, oemOk, dealDesk, showroomDesk, staffDesk, gmHome, monthlyOk, oemClaimDesk, serviceDesk, sipDesk }) {
   const auth = useAuth();
-  const { user, isOwner, isSalesStaff, isField, isMoneyDesk, isAccounts, isSipAccounts, canViewFinance, isOemFinance, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canViewMonthly, canMatchOemClaims, sessionError, retrySession } = auth;
+  const { user, isOwner, isSalesStaff, isField, isMoneyDesk, isAccounts, isSipAccounts, canViewFinance, isOemFinance, isCrm, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canViewMonthly, canMatchOemClaims, sessionError, retrySession } = auth;
   const loc = useLocation();
   if (user === undefined) {
     return (
@@ -87,6 +88,10 @@ function Protected({ children, ownerOnly, salesOnly, moneyDesk, financeView, fie
   if (isSipAccounts && !sipDesk && loc.pathname !== "/settings") {
     return <Navigate to="/sip" replace />;
   }
+  // CRM stays on its own desk. Existing roles are unchanged by this gate.
+  if (isCrm && loc.pathname !== "/" && loc.pathname !== "/whatsapp" && loc.pathname !== "/settings") {
+    return <Navigate to="/" replace />;
+  }
   if (ownerOnly && !isOwner) return <Navigate to={homePath(auth)} replace />;
   if (sipDesk && !isOwner && !isSipAccounts) return <Navigate to={homePath(auth)} replace />;
   if (dealDesk && !canEditCommercials) return <Navigate to={homePath(auth)} replace />;
@@ -102,16 +107,17 @@ function Protected({ children, ownerOnly, salesOnly, moneyDesk, financeView, fie
   if (financeView && !canViewFinance) return <Navigate to={homePath(auth)} replace />;
   if (moneyDesk && !isMoneyDesk) return <Navigate to={homePath(auth)} replace />;
   if (oemClaimDesk && !canMatchOemClaims) return <Navigate to={homePath(auth)} replace />;
-  if (salesOnly && !isSalesStaff && !(fieldOk && isField) && !(accountsOk && isAccounts)) {
+  if (salesOnly && !isSalesStaff && !isCrm && !(fieldOk && isField) && !(accountsOk && isAccounts)) {
     return <Navigate to={homePath(auth)} replace />;
   }
   return <Layout><ErrorBoundary compact>{children}</ErrorBoundary></Layout>;
 }
 
 function HomeRedirect() {
-  const { isAccounts, isField, isExecutive, isOemFinance, isSipAccounts, isSalesGm, isTl, isTeamLead } = useAuth();
+  const { isAccounts, isField, isExecutive, isOemFinance, isSipAccounts, isSalesGm, isTl, isTeamLead, isCrm } = useAuth();
   if (isOemFinance) return <Navigate to="/oem-finance" replace />;
   if (isSipAccounts) return <Navigate to="/sip" replace />;
+  if (isCrm) return <CrmDashboard />;
   if (isAccounts) return <Navigate to="/accounts" replace />;
   if (isField) return <Navigate to="/field" replace />;
   if (isSalesGm) return <SalesGmDashboard />;

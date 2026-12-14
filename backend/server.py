@@ -98,6 +98,7 @@ auth_router = authmod.build_router(db)
 current_user = auth_router.current_user
 owner_only = auth_router.owner_only
 sales_staff_only = auth_router.sales_staff_only
+sales_staff_or_crm = auth_router.sales_staff_or_crm
 deal_desk_only = auth_router.deal_desk_only
 showroom_desk_only = auth_router.showroom_desk_only
 money_desk_only = auth_router.money_desk_only
@@ -644,6 +645,32 @@ def lead_actions(lead, act=None):
     priced = _is_priced(lead)
     schemed = _has_persisted_scheme(lead)
     is_exec = role == "executive"
+    if role == "crm":
+        own = _executive_name_matches(act, (lead or {}).get("executive"))
+        return {
+            "canBook": mutable and not booked,
+            "canPrice": False,
+            "canScheme": False,
+            "canPayment": own and pay_mutable and booked,
+            "canFinanceReceipt": False,
+            "canDeliver": False,
+            "canClose": False,
+            "canCancel": False,
+            "cancelNeedsOwner": False,
+            "canEditLead": False,
+            "isBooked": booked,
+            "isDelivered": delivered,
+            "isActive": active,
+            "isLocked": not mutable,
+            "priceCompleted": priced,
+            "schemeCompleted": schemed,
+            "deliveryCompleted": delivered,
+            "execPipelineOnly": True,
+            "crmDesk": True,
+            "crmOwnsBooking": own and booked,
+            "oemAutoDelivered": oem_auto,
+            "oemInvoiced": bool((lead or {}).get("oemInvoiced") or oem_auto),
+        }
     if is_exec and (lead or {}).get("assignmentPending"):
         return {
             "canBook": False,
@@ -4953,6 +4980,62 @@ async def field_dashboard(_field=Depends(field_viewer_only)):
     return await _ops_pipeline_dashboard()
 
 
+@api.get("/crm/dashboard")
+async def crm_dashboard(user=Depends(current_user)):
+    """WhatsApp replies to handle, plus bookings this CRM login converted.
+
+    Excess is shown on those bookings the way an executive sees it. The
+    showroom-wide excess list stays off this desk.
+    """
+    if not _is_crm(user):
+        raise HTTPException(403, "CRM desk is for the CRM login.")
+    now = now_iso()
+    threads = [_thread_view(t, now) for t in await _visible_threads(user)]
+    needs = [t for t in threads if t.get("needsReply")]
+    bookings = []
+    outstanding = 0.0
+    excess = 0.0
+    async for lead in db.leads.find({"bookingDate": {"$gt": ""}}, {
+        "leadId": 1, "customerName": 1, "mobile": 1, "executive": 1,
+        "previousExecutive": 1, "interestedModel": 1, "variant": 1,
+        "bookingDate": 1, "customerOutstanding": 1, "excessReceived": 1,
+        "currentStatus": 1, "accountStatus": 1, "_id": 0,
+    }):
+        if not _executive_name_matches(user, lead.get("executive")):
+            continue
+        if not _is_booked(lead):
+            continue
+        owed = ce.round2(ce.num(lead.get("customerOutstanding")))
+        extra = ce.round2(ce.num(lead.get("excessReceived")))
+        outstanding = ce.round2(outstanding + max(0.0, owed))
+        excess = ce.round2(excess + max(0.0, extra))
+        bookings.append({
+            "leadId": lead.get("leadId"),
+            "customerName": lead.get("customerName") or "",
+            "mobile": lead.get("mobile") or "",
+            "executive": lead.get("executive") or "",
+            "previousExecutive": lead.get("previousExecutive") or "",
+            "interestedModel": lead.get("interestedModel") or "",
+            "variant": lead.get("variant") or "",
+            "bookingDate": lead.get("bookingDate") or "",
+            "customerOutstanding": owed,
+            "excessReceived": extra,
+            "currentStatus": lead.get("currentStatus") or "",
+        })
+    bookings.sort(key=lambda r: str(r.get("bookingDate") or ""), reverse=True)
+    return {
+        "needsReply": len(needs),
+        "unread": len([t for t in threads if t.get("unread")]),
+        "activeChats": len([t for t in threads if t.get("sessionOpen")]),
+        "threads": len(threads),
+        "waiting": needs[:40],
+        "bookings": bookings,
+        "bookingCount": len(bookings),
+        "customerOutstanding": outstanding,
+        "excessReceived": excess,
+    }
+
+
 @api.get("/sales-gm/dashboard")
 async def sales_gm_dashboard(_gm=Depends(sales_gm_only)):
     """Sales GM showroom board — all executives, deal-desk access, no money posting."""
@@ -4995,13 +5078,69 @@ def _require_own_lead(lead, user):
                  "Ask the owner or your team leader to reallocate it.")
 
 
+def _is_crm(user) -> bool:
+    return str((user or {}).get("role") or "").strip().lower() == "crm"
+
+
+def _crm_doc_own(lead, user) -> bool:
+    """KYC on a chat CRM is working, or on a booking this login converted.
+
+    A lead another desk has already booked stays visible in WhatsApp, but its
+    KYC stays closed unless this CRM login is the assigned executive.
+    """
+    if not _is_crm(user):
+        return _is_own_lead(lead, user)
+    if _executive_name_matches(user, (lead or {}).get("executive")):
+        return True
+    return not _is_booked(lead)
+
+
 async def _require_lead_visible(lead, user):
+    if _is_crm(user):
+        if _executive_name_matches(user, (lead or {}).get("executive")):
+            return
+        thread = await db.whatsapp_threads.find_one(
+            {"leadId": (lead or {}).get("leadId")}, {"_id": 1})
+        if thread:
+            return
+        raise HTTPException(
+            403,
+            "CRM can open a lead from its WhatsApp conversation, or a booking this login converted.",
+        )
     _require_own_lead(lead, user)
     if not authmod.is_team_lead(user):
         return
     names = await team_scope.team_member_names(db, user)
     if not team_scope.lead_in_names(lead, names, user):
         raise HTTPException(403, "This lead is not on your team.")
+
+
+async def _crm_take_lead(lead, act):
+    """Move a converted booking onto the CRM login that did the conversion.
+
+    A reply without conversion leaves the original executive. Bookings another
+    person already converted stay with that person; this is only called from
+    the CRM convert path.
+    """
+    if not _is_crm(act):
+        return lead
+    name = str((act or {}).get("name") or "").strip()
+    if not name:
+        raise HTTPException(422, "This CRM login has no name, so the booking cannot be assigned.")
+    previous = str((lead or {}).get("executive") or "").strip()
+    patch = {
+        "executive": name,
+        "crmConvertedBy": name,
+        "crmConvertedAt": now_iso(),
+        "lastUpdated": now_iso(),
+        "lastUpdatedBy": (act or {}).get("email") or "",
+    }
+    if previous and previous != name:
+        patch["previousExecutive"] = previous
+    await db.leads.update_one({"leadId": lead["leadId"]}, {"$set": patch})
+    await db.whatsapp_threads.update_one(
+        {"leadId": lead["leadId"]}, {"$set": {"executive": name}})
+    return await db.leads.find_one({"leadId": lead["leadId"]})
 
 
 async def _team_visible_lead_ids(user, lead_ids):
@@ -6972,7 +7111,8 @@ async def customer_360(lead_id: str, user=Depends(current_user)):
     try:
         extra_reqs = [lead.get("approvalRequestId")] if lead.get("approvalRequestId") else []
         documents = await lead_docs.list_docs(
-            db, user, lead_id=lead_id, own=_is_own_lead(lead, user),
+            db, user, lead_id=lead_id,
+            own=_crm_doc_own(lead, user) if _is_crm(user) else _is_own_lead(lead, user),
             extra_request_ids=extra_reqs)
     except Exception as exc:
         logger.exception("list_docs failed for %s: %s", lead_id, exc)
@@ -7010,6 +7150,12 @@ async def customer_360(lead_id: str, user=Depends(current_user)):
 
 
 async def _document_own(doc, user) -> bool:
+    if _is_crm(user):
+        if doc.get("leadId"):
+            lead = await db.leads.find_one({"leadId": doc["leadId"]}) or {}
+            await _require_lead_visible(lead, user)
+            return _crm_doc_own(lead, user)
+        return False
     if _can_approve_leads(user) or authmod.is_showroom_desk(user):
         return True
     if doc.get("leadId"):
@@ -7036,8 +7182,9 @@ async def list_lead_documents(lead_id: str, user=Depends(current_user)):
         extra.append(pending["requestId"])
     if lead.get("approvalRequestId"):
         extra.append(lead["approvalRequestId"])
+    own = _crm_doc_own(lead, user) if _is_crm(user) else _is_own_lead(lead, user)
     return await lead_docs.list_docs(
-        db, user, lead_id=lead_id, own=_is_own_lead(lead, user), extra_request_ids=extra)
+        db, user, lead_id=lead_id, own=own, extra_request_ids=extra)
 
 
 @api.post("/leads/{lead_id}/documents")
@@ -7049,7 +7196,7 @@ async def upload_lead_document(lead_id: str, kind: str = Form(...),
     lead = await get_lead_or_404(lead_id)
     await _require_lead_visible(lead, user)
     kind = lead_docs.require_kind(kind)
-    own = _is_own_lead(lead, user)
+    own = _crm_doc_own(lead, user) if _is_crm(user) else _is_own_lead(lead, user)
     if not lead_docs.can_upload_kind(user, kind, own=own):
         raise HTTPException(403, "You cannot upload this kind of document.")
     snos = lead_docs.parse_unit_snos(kind, unitSno, unitSnos)
@@ -9951,8 +10098,77 @@ async def _apply_book_enquiry(lead, body, act):
     return await db.leads.find_one({"leadId": lead["leadId"]})
 
 
+class CrmEnquiryIn(BaseModel):
+    customerName: Optional[str] = None
+    city: Optional[str] = None
+    village: Optional[str] = None
+    remarks: Optional[str] = None
+    interestedModel: Optional[str] = None
+    variant: Optional[str] = None
+    budget: Optional[float] = None
+    customerType: Optional[str] = None
+    gstin: Optional[str] = None
+    financeRequired: Optional[str] = None
+    exchangeRequired: Optional[str] = None
+    nextFollowupDate: Optional[str] = None
+    currentStatus: Optional[str] = None
+
+
+@api.put("/leads/{lead_id}/crm-update")
+async def crm_update_lead(lead_id: str, body: CrmEnquiryIn, act=Depends(actor), user=Depends(current_user)):
+    """CRM may record what the WhatsApp conversation said. Assignment stays put."""
+    if not _is_crm(user):
+        raise HTTPException(403, authmod.crm_deny_detail())
+    lead = await get_lead_or_404(lead_id)
+    await _require_lead_visible(lead, user)
+    booked = _is_booked(lead)
+    own = _executive_name_matches(user, lead.get("executive"))
+    if booked and not own:
+        raise HTTPException(
+            409,
+            "This booking stays with the executive who converted it. CRM can still reply on WhatsApp.",
+        )
+    if _acct(lead) != "Active":
+        raise HTTPException(409, "This lead is not active.")
+    allowed_status = {"", "New", "Contacted", "Follow-up", "In Progress"}
+    patch = {}
+    raw = body.model_dump(exclude_unset=True)
+    text_fields = ("customerName", "city", "village", "remarks", "gstin",
+                   "financeRequired", "exchangeRequired", "nextFollowupDate")
+    for key in text_fields:
+        if key in raw and raw[key] is not None:
+            patch[key] = str(raw[key]).strip()
+    if "gstin" in patch:
+        patch["gstin"] = patch["gstin"].upper()
+    if not booked:
+        if "interestedModel" in raw and raw["interestedModel"] is not None:
+            patch["interestedModel"] = str(raw["interestedModel"]).strip()
+        if "variant" in raw and raw["variant"] is not None:
+            patch["variant"] = str(raw["variant"]).strip()
+        if "budget" in raw and raw["budget"] is not None:
+            patch["budget"] = ce.round2(max(0.0, ce.num(raw["budget"])))
+        if "customerType" in raw and raw["customerType"] is not None:
+            patch["customerType"] = str(raw["customerType"]).strip() or "Individual"
+        if "currentStatus" in raw and raw["currentStatus"] is not None:
+            status = str(raw["currentStatus"]).strip()
+            if status not in allowed_status:
+                raise HTTPException(422, "CRM can set New, Contacted, Follow-up, or In Progress.")
+            if status:
+                patch["currentStatus"] = status
+    if not patch:
+        return _lead_for_viewer(clean(lead), user)
+    patch["lastUpdated"] = now_iso()
+    patch["lastUpdatedBy"] = (act or {}).get("email") or ""
+    await db.leads.update_one({"leadId": lead_id}, {"$set": patch})
+    await recompute_lead(lead_id)
+    updated = await db.leads.find_one({"leadId": lead_id})
+    await sheet_sync("leads", clean(dict(updated)))
+    await write_audit(act, "update", "crm-enquiry", leadId=lead_id, old={}, new=patch)
+    return _lead_for_viewer(clean(updated), user)
+
+
 @api.post("/leads/{lead_id}/convert-booking")
-async def convert_booking(lead_id: str, body: BookingIn, act=Depends(actor), _sales=Depends(sales_staff_only)):
+async def convert_booking(lead_id: str, body: BookingIn, act=Depends(actor), _sales=Depends(sales_staff_or_crm)):
     lead = await get_lead_or_404(lead_id)
     await _require_lead_visible(lead, _sales)
     _require_action(lead, "canBook", "conversion to booking", act)
@@ -10005,6 +10221,11 @@ async def convert_booking(lead_id: str, body: BookingIn, act=Depends(actor), _sa
     # no bookingDate yet, so the gate used createdDate: a back-dated booking was
     # priced on the booking-day list but compared with today's list, and the
     # difference (e.g. the ₹15,000 Turbo uplift) was parked as a dealer discount.
+    if _is_crm(act):
+        thread = await db.whatsapp_threads.find_one({"leadId": lead_id}, {"_id": 1})
+        if not thread:
+            raise HTTPException(409, "CRM can convert a lead after its WhatsApp conversation.")
+        lead = await _crm_take_lead(lead, act)
     await _require_booking_deal_approval(
         {**lead, "bookingDate": lead.get("bookingDate") or bdate}, act)
     if ce.num(lead.get("grossVehicleCost")) <= 0 or ce.num(lead.get("customerPayable")) <= 0:
@@ -10025,7 +10246,7 @@ async def convert_booking(lead_id: str, body: BookingIn, act=Depends(actor), _sa
     await db.leads.update_one({"leadId": lead_id}, {"$set": {
         "currentStatus": "Delivered" if (lead.get("oemAutoDelivered") and _is_delivered(lead)) else "Booked",
         "bookingDate": bdate, "bookingAmount": requested,
-        "executive": body.executive or lead.get("executive"), "financeRequired": body.financeRequired,
+        "executive": ((act or {}).get("name") or lead.get("executive")) if _is_crm(act) else (body.executive or lead.get("executive")), "financeRequired": body.financeRequired,
         "exchangeRequired": body.exchangeRequired, "lastPaymentMode": body.paymentMode, "lastUpdated": now_iso(),
         # A lead that cancelled and has now booked again is a live deal: the
         # customer owes the payable once more, and the money held stops being a
@@ -12314,6 +12535,20 @@ async def add_payment(lead_id: str, body: PaymentIn, act=Depends(actor), user=De
         )
     lead = await get_lead_or_404(lead_id)
     await _require_lead_visible(lead, user)
+    if role == "crm":
+        if body.paymentMode == "Finance":
+            raise HTTPException(403, "CRM can record a customer payment only on a booking this login converted.")
+        if not _executive_name_matches(user, lead.get("executive")):
+            raise HTTPException(403, "CRM can record a customer payment only on a booking this login converted.")
+        _require_action(lead, "canPayment", "customer payment (only Active leads)", act)
+        await _require_related_docs(lead, act)
+        rec = await _add_payment_internal(lead_id, body)
+        await recompute_lead(lead_id)
+        await _refresh_billing_summary_if_delivered(lead_id)
+        await write_audit(act, "receipt", "payment", leadId=lead_id, paymentId=rec.get("receiptNumber"),
+                          financeFileNumber=rec.get("financeFileNumber") or "",
+                          new={"amount": rec.get("amount"), "mode": body.paymentMode, "runningTotal": rec.get("runningTotal")})
+        return rec
     if body.paymentMode == "Finance":
         if role not in (*authmod.SALES_ROLES, *authmod.MONEY_ROLES):
             raise HTTPException(
@@ -16101,7 +16336,7 @@ async def deal_preview(model: str = "", variant: str = "", cxDemand: float = 0,
     else:
         deal = await _deal_format_for(model, variant, cxDemand, on, passOnKeys)
     role = ((user or {}).get("role") or "").strip().lower()
-    if role == "executive":
+    if role in ("executive", "crm"):
         return _exec_safe_deal_preview(deal)
     if not _is_owner_user(user):
         return _staff_safe_deal_preview(deal)
@@ -16149,7 +16384,7 @@ async def _deal_from_quote(model, variant, cx, on, pass_on, units=None):
 
 
 @api.post("/commercial/deal-sheet.pdf")
-async def deal_sheet_preview_pdf(body: DealSheetPreviewIn, _sales=Depends(sales_staff_only)):
+async def deal_sheet_preview_pdf(body: DealSheetPreviewIn, _sales=Depends(sales_staff_or_crm)):
     """Printable customer deal sheet from the live quote (before the lead exists)."""
     customer = body.model_dump()
     deal = await _deal_from_quote(
@@ -17013,6 +17248,13 @@ async def list_activities(lead_id: Optional[str] = None, month: Optional[str] = 
                          year: Optional[str] = None, user=Depends(current_user)):
     q = {"leadId": lead_id} if lead_id else {}
     rows = [clean(a) for a in await db.activities.find(q).sort("activityId", -1).to_list(2000)]
+    if _is_crm(user):
+        if lead_id:
+            await _require_lead_visible(await get_lead_or_404(lead_id), user)
+        else:
+            mine = {l.get("leadId") for l in _leads_for_executive(
+                await db.leads.find({}, {"leadId": 1, "executive": 1}).to_list(5000), user)}
+            rows = [a for a in rows if a.get("leadId") in mine]
     if _is_scoped_sales(user):
         mine = await _own_lead_ids(user)
         rows = [a for a in rows if a.get("leadId") in mine]
@@ -17021,9 +17263,14 @@ async def list_activities(lead_id: Optional[str] = None, month: Optional[str] = 
 
 
 @api.post("/leads/{lead_id}/activities")
-async def add_activity(lead_id: str, body: ActivityIn, act=Depends(actor), _sales=Depends(sales_staff_only)):
+async def add_activity(lead_id: str, body: ActivityIn, act=Depends(actor), _sales=Depends(sales_staff_or_crm)):
     lead = await get_lead_or_404(lead_id)
     await _require_lead_visible(lead, _sales)
+    if _is_crm(_sales) and _is_booked(lead) and not _executive_name_matches(_sales, lead.get("executive")):
+        raise HTTPException(
+            409,
+            "This booking stays with the executive who converted it. CRM can still reply on WhatsApp.",
+        )
     if _acct(lead) != "Active":
         raise HTTPException(
             409,
@@ -21459,15 +21706,25 @@ async def botspace_run_model_ask(confirm: bool = False, limit: int = 500, act=De
 
 @api.get("/leads/{lead_id}/whatsapp")
 async def lead_whatsapp_thread(lead_id: str, user=Depends(current_user)):
-    await _require_lead_visible(await get_lead_or_404(lead_id), user)
-    return await wa.list_thread(lead_id)
+    lead = await get_lead_or_404(lead_id)
+    await _require_lead_visible(lead, user)
+    data = await wa.list_thread(lead_id)
+    if _is_crm(user) and not _executive_name_matches(user, lead.get("executive")):
+        data["canSendBooking"] = False
+        data["canSendReview"] = False
+    elif _is_crm(user):
+        data["canSendReview"] = False
+    return data
 
 
 @api.post("/leads/{lead_id}/whatsapp/booking-confirm")
 async def lead_whatsapp_booking_confirm(lead_id: str, body: Optional[GoogleReviewIn] = None,
                                         user=Depends(current_user)):
     """Send booking confirmation template. Lead must already be booked."""
-    await _require_lead_visible(await get_lead_or_404(lead_id), user)
+    lead = await get_lead_or_404(lead_id)
+    await _require_lead_visible(lead, user)
+    if _is_crm(user) and not _executive_name_matches(user, lead.get("executive")):
+        raise HTTPException(403, "CRM can send a booking confirmation only for a booking this login converted.")
     force = bool(body and body.force)
     res = await wa.notify_booking(lead_id, force=force, immediate=True)
     if res.get("reason") == "not-booked":
@@ -21575,7 +21832,9 @@ async def whatsapp_summary(user=Depends(current_user)):
 
 
 @api.post("/whatsapp/threads/{lead_id}/read")
-async def whatsapp_mark_read(lead_id: str):
+async def whatsapp_mark_read(lead_id: str, user=Depends(current_user)):
+    if _is_crm(user):
+        await _require_lead_visible(await get_lead_or_404(lead_id), user)
     res = await db.whatsapp_threads.update_one(
         {"leadId": lead_id}, {"$set": {"lastReadAt": now_iso()}})
     if res.matched_count == 0:
