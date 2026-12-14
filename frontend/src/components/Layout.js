@@ -106,13 +106,24 @@ const OEM_NAV = [
   ]},
 ];
 
-function Sidebar({ isOwner, isAccounts, isSipAccounts, isSalesStaff, isField, isMoneyDesk, canViewFinance, isOemFinance, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canApproveLeads, isExecutive, isTl, isTeamLead, canViewMonthly, canMatchOemClaims, serviceAreas, pendingApprovals, open, onNavigate, onClose, sipMode }) {
+const CRM_NAV = [
+  { section: "CRM desk", items: [
+    { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
+    { to: "/whatsapp", label: "WhatsApp", icon: MessageCircle },
+  ]},
+  { section: "Admin", items: [
+    { to: "/settings", label: "Settings", icon: SettingsIcon },
+  ]},
+];
+
+function Sidebar({ isOwner, isAccounts, isSipAccounts, isSalesStaff, isField, isMoneyDesk, canViewFinance, isOemFinance, isCrm, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canApproveLeads, isExecutive, isTl, isTeamLead, canViewMonthly, canMatchOemClaims, serviceAreas, pendingApprovals, open, onNavigate, onClose, sipMode }) {
   const claimsDesk = useClaimsDeskMode();
   const deskLabel = sipMode || isSipAccounts ? "Family SIP Balance"
     : isOemFinance ? "OEM finance desk"
+    : isCrm ? "CRM WhatsApp desk"
     : isAccounts ? "Accounts desk" : isField ? "Field desk" : isSalesGm ? "Sales GM desk"
       : isTl ? "Showroom Admin desk" : isTeamLead ? "Team Leader desk" : "EV Dealership";
-  const nav = (sipMode || isSipAccounts) ? SIP_NAV : (isOemFinance ? OEM_NAV : NAV);
+  const nav = (sipMode || isSipAccounts) ? SIP_NAV : (isOemFinance ? OEM_NAV : (isCrm ? CRM_NAV : NAV));
   return (
     <aside
       data-testid="app-sidebar"
@@ -229,7 +240,7 @@ function SyncBadge() {
 }
 
 function GlobalLeadSearch() {
-  const { isOemFinance, isSalesStaff, isField } = useAuth();
+  const { isOemFinance, isCrm, isSalesStaff, isField } = useAuth();
   const navigate = useNavigate();
   const [q, setQ] = useState("");
   const [hits, setHits] = useState([]);
@@ -246,13 +257,13 @@ function GlobalLeadSearch() {
   const box = useRef(null);
 
   useEffect(() => {
-    if (isOemFinance) return undefined;
+    if (isOemFinance || isCrm) return undefined;
     get("/masters").then(setMasters).catch(() => {});
     return undefined;
-  }, [isOemFinance]);
+  }, [isOemFinance, isCrm]);
 
   useEffect(() => {
-    if (isOemFinance) return undefined;
+    if (isOemFinance || isCrm) return undefined;
     const term = q.trim();
     const mine = ++seq.current;
     if (term.length < 2) { setHits([]); setState(""); return undefined; }
@@ -272,7 +283,7 @@ function GlobalLeadSearch() {
       });
     }, 250);
     return () => clearTimeout(t);
-  }, [q, isOemFinance]);
+  }, [q, isOemFinance, isCrm]);
 
   useEffect(() => {
     const onDoc = (e) => {
@@ -295,7 +306,7 @@ function GlobalLeadSearch() {
     setDrawerLead(id);
   };
 
-  if (isOemFinance) return null;
+  if (isOemFinance || isCrm) return null;
 
   return (
     <div className="relative flex-1 min-w-0 max-w-md" ref={box} data-testid="global-lead-search">
@@ -444,7 +455,7 @@ function Topbar({ onMenuOpen, sipMode }) {
 }
 
 export default function Layout({ children }) {
-  const { user, isOwner, isAccounts, isSipAccounts, isSalesStaff, isField, isMoneyDesk, canViewFinance, isOemFinance, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canApproveLeads, isExecutive, isTl, isTeamLead, canViewMonthly, canMatchOemClaims, sessionError, retrySession } = useAuth();
+  const { user, isOwner, isAccounts, isSipAccounts, isSalesStaff, isField, isMoneyDesk, canViewFinance, isOemFinance, isCrm, canEditCommercials, canManageShowroom, canManageStaff, isSalesGm, canApproveLeads, isExecutive, isTl, isTeamLead, canViewMonthly, canMatchOemClaims, sessionError, retrySession } = useAuth();
   const [navOpen, setNavOpen] = useState(false);
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const location = useLocation();
@@ -502,6 +513,7 @@ export default function Layout({ children }) {
         isMoneyDesk={isMoneyDesk}
         canViewFinance={canViewFinance}
         isOemFinance={isOemFinance}
+        isCrm={isCrm}
         canEditCommercials={canEditCommercials}
         canManageShowroom={canManageShowroom}
         canManageStaff={canManageStaff}

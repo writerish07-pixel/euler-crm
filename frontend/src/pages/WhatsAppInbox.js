@@ -6,6 +6,8 @@ import { fmtDate } from "../lib/format";
 import { PageHeader, Table, Badge, Button, Card, Input, Select } from "../components/ui";
 import LeadWhatsApp from "./LeadWhatsApp";
 import { useDebouncedValue } from "../lib/useDebounced";
+import { useAuth } from "../context/AuthContext";
+import CrmLeadPanel from "./CrmLeadPanel";
 
 const FILTERS = [
   ["all", "All"],
@@ -37,7 +39,10 @@ function ago(iso) {
 }
 
 export default function WhatsAppInbox() {
+  const auth = useAuth();
+  const isCrm = Boolean(auth && auth.isCrm);
   const [tab, setTab] = useState("inbox");
+  const [crmLead, setCrmLead] = useState(null);
   const [filter, setFilter] = useState("all");
   const [q, setQ] = useState("");
   const [data, setData] = useState({ total: 0, threads: [] });
@@ -163,6 +168,11 @@ export default function WhatsAppInbox() {
                   <h3 className="font-heading font-bold text-ink">{active.customerName || active.phone}</h3>
                   <span className="font-mono text-xs text-ink-faint">{active.leadId}</span>
                   {active.executive && <Badge tone="bg-indigo-50 text-indigo-700 ring-indigo-600/20">{active.executive}</Badge>}
+                  {isCrm && (
+                    <Button variant="secondary" data-testid="crm-update-lead" onClick={() => setCrmLead(active.leadId)}>
+                      Update lead
+                    </Button>
+                  )}
                   {!active.sessionOpen && (
                     <span className="ml-auto flex items-center gap-1 text-xs text-ink-soft">
                       <Clock size={13} /> 24-hour window closed
@@ -170,6 +180,9 @@ export default function WhatsAppInbox() {
                   )}
                 </div>
                 <LeadWhatsApp leadId={active.leadId} />
+                {isCrm && crmLead === active.leadId && (
+                  <CrmLeadPanel leadId={active.leadId} onClose={() => setCrmLead(null)} onChanged={load} />
+                )}
               </>
             ) : (
               <div className="h-full grid place-items-center py-16 text-center">

@@ -23,6 +23,9 @@ ALLOWED_ROLES = (
     "owner", "sales_gm", "tl", "team_lead", "executive", "accounts", "asm", "rm", "oem_finance",
     # Outside org — Family SIP cash log only. Not Euler CRM Accounts.
     "sip_accounts",
+    # WhatsApp desk. Not a sales role: replies on any chat, updates the lead from
+    # that conversation, and keeps only the bookings this login converts.
+    "crm",
 )
 # `tl` is Showroom Admin — the old full-desk Team Leader (whole showroom).
 # `team_lead` is a working TL: same sidebar as an executive, deal steps on the
@@ -115,6 +118,46 @@ def external_deny_detail(role: str) -> str:
     if str(role or "").strip().lower() == "sip_accounts":
         return "This account can only open the Family SIP cash log."
     return "This account can only open the OEM finance report."
+
+
+# CRM is dealership staff, but many GET routes have no role check. Fail closed
+# here, the same way outside roles do, without putting `crm` in EXTERNAL_ROLES.
+_CRM_EXACT_PATHS = (
+    "/api/auth/me",
+    "/api/auth/change-password",
+    "/api/crm/dashboard",
+    "/api/masters",
+    "/api/whatsapp/threads",
+    "/api/whatsapp/summary",
+    "/api/whatsapp/messages",
+    "/api/price-master/variants",
+    "/api/commercial/deal-preview",
+    "/api/commercial/deal-sheet.pdf",
+    "/api/activities",
+)
+_CRM_LEAD_PATH = re.compile(
+    r"^/api/leads/[^/]+"
+    r"(?:/(?:360|whatsapp|whatsapp/reply|whatsapp/booking-confirm|documents|"
+    r"convert-booking|payments|activities|crm-update))?$"
+)
+_CRM_DOC_FILE = re.compile(r"^/api/documents/[^/]+/file$")
+_CRM_THREAD_READ = re.compile(r"^/api/whatsapp/threads/[^/]+/read$")
+
+
+def crm_path_allowed(path: str) -> bool:
+    """Exact CRM desk paths. A new route stays denied until it is listed."""
+    path = (path or "").rstrip("/") or "/"
+    if path in _CRM_EXACT_PATHS:
+        return True
+    return bool(
+        _CRM_LEAD_PATH.match(path)
+        or _CRM_DOC_FILE.match(path)
+        or _CRM_THREAD_READ.match(path)
+    )
+
+
+def crm_deny_detail() -> str:
+    return "This account can only open the CRM WhatsApp desk."
 
 
 def _secret():
@@ -352,6 +395,10 @@ def build_router(db):
             path = (request.url.path or "").rstrip("/") or "/"
             if not external_path_allowed(role, path):
                 raise HTTPException(403, external_deny_detail(role))
+        if role == "crm":
+            path = (request.url.path or "").rstrip("/") or "/"
+            if not crm_path_allowed(path):
+                raise HTTPException(403, crm_deny_detail())
         return user
 
     async def owner_only(user=Depends(current_user)):
@@ -372,6 +419,17 @@ def build_router(db):
                 "Only Owner / Sales GM / Showroom Admin / Team Leader / Executive can add or update leads and bookings.",
             )
         return user
+
+    async def sales_staff_or_crm(user=Depends(current_user)):
+        """Existing sales roles keep the same gate. CRM may use this only on
+        convert-booking, the quote deal sheet, and activity logging."""
+        role = str(user.get("role") or "").strip().lower()
+        if role == "crm" or role in SALES_ROLES:
+            return user
+        raise HTTPException(
+            403,
+            "Only Owner / Sales GM / Showroom Admin / Team Leader / Executive can add or update leads and bookings.",
+        )
 
     async def deal_desk_only(user=Depends(current_user)):
         """Owner + Sales GM + Team Leader — the commercial steps that close a deal.
@@ -553,6 +611,8 @@ def build_router(db):
             name = login_id or "OEM Finance"
         if role == "sip_accounts" and not name:
             name = login_id or "SIP Accounts"
+        if role == "crm" and not name:
+            raise HTTPException(422, "Name is required for a CRM login — bookings are assigned to that name")
         doc = {"userId": user_id, "email": email,
                "loginId": login_id, "loginIdNorm": norm,
                "passwordHash": hash_password(pw),
@@ -633,6 +693,7 @@ def build_router(db):
     router.current_user = current_user
     router.owner_only = owner_only
     router.sales_staff_only = sales_staff_only
+    router.sales_staff_or_crm = sales_staff_or_crm
     router.deal_desk_only = deal_desk_only
     router.showroom_desk_only = showroom_desk_only
     router.money_desk_only = money_desk_only

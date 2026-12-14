@@ -123,11 +123,11 @@ def can_read_kind(user, kind: str, *, own: bool = False) -> bool:
     if group == "kyc":
         if role in ("owner", "sales_gm", "tl", "team_lead", "accounts"):
             return True
-        return role == "executive" and own
+        return role in ("executive", "crm") and own
     if group == "deal":
         if role in ("owner", "sales_gm", "tl", "team_lead", "accounts"):
             return True
-        return role == "executive" and own
+        return role in ("executive", "crm") and own
     if group == "oem_extra":
         if role in ("owner", "sales_gm", "tl", "team_lead", "accounts"):
             return True
@@ -152,11 +152,11 @@ def can_upload_kind(user, kind: str, *, own: bool = False) -> bool:
     if group == "kyc":
         if role in ("owner", "sales_gm", "tl", "team_lead"):
             return True
-        return role == "executive" and own
+        return role in ("executive", "crm") and own
     if group == "deal":
         if role in ("owner", "sales_gm", "tl", "team_lead"):
             return True
-        return role == "executive" and own
+        return role in ("executive", "crm") and own
     if group == "oem_extra":
         if role in ("owner", "sales_gm", "tl", "team_lead"):
             return True

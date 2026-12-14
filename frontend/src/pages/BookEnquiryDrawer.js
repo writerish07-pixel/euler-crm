@@ -46,8 +46,8 @@ export function bookingDealAlreadyApproved(lead, budget, additional) {
 
 /** Convert to Booking: fill model / deal / KYC, then book or send for approval. */
 export default function BookEnquiryDrawer({ lead, onClose, onDone }) {
-  const { canSeeOwnerCommercials, isExecutive, isTeamLead } = useAuth();
-  const hideScheme = isExecutive || isTeamLead;
+  const { canSeeOwnerCommercials, isExecutive, isTeamLead, isCrm } = useAuth();
+  const hideScheme = isExecutive || isTeamLead || isCrm;
   const [masters, setMasters] = useState(null);
   const [variants, setVariants] = useState([]);
   const [model, setModel] = useState(lead.interestedModel || "");
