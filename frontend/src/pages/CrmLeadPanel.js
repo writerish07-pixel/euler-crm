@@ -163,7 +163,7 @@ export default function CrmLeadPanel({ leadId, onClose, onChanged }) {
           )}
           {owns && (
             <Card className="p-4 space-y-2" data-testid="crm-booking-money">
-              <div className="text-sm">Outstanding {inr(lead.customerOutstanding || 0)} · Excess {inr(lead.excessReceived || 0)}</div>
+              <div className="text-sm">Outstanding {inr(lead.customerOutstanding || 0)}</div>
               {actions.canPayment && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
                   <Field label="Amount"><Input data-testid="crm-pay-amount" value={pay.amount} onChange={(e) => setPay((p) => ({ ...p, amount: e.target.value }))} /></Field>

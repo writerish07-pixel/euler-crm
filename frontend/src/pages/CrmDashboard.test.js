@@ -41,6 +41,8 @@ test("CRM desk shows waiting replies and converted bookings", async () => {
   expect(host.querySelector('[data-testid="crm-dashboard"]')).toBeTruthy();
   expect(host.textContent).toMatch(/Asha/);
   expect(host.textContent).toMatch(/Ravi/);
+  expect(host.textContent).not.toMatch(/Excess/);
+  expect(host.textContent).not.toMatch(/Outstanding/);
   expect(mockGet).toHaveBeenCalledWith("/crm/dashboard");
   await act(async () => { root.unmount(); });
   host.remove();

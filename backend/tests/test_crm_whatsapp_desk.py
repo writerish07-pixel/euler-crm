@@ -192,3 +192,32 @@ async def test_executive_whatsapp_scope_is_unchanged(client):
     assert other not in ids
     assert (await client.get("/api/leads", headers=hdr)).status_code == 200
     assert (await client.get("/api/crm/dashboard", headers=hdr)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_staff_register_accepts_crm_without_adding_an_executive(client):
+    """Staff & Reports can record a CRM person. That name stays off the executive roster."""
+    assert "crm" in server.STAFF_ROLES
+    before = set((await client.get("/api/masters")).json().get("executives") or [])
+    created = await client.post("/api/staff", json={
+        "name": "Neha CRM Desk", "mobile": "9811107788", "role": "crm"})
+    assert created.status_code == 200, created.text
+    row = created.json()
+    assert row["role"] == "crm"
+    assert row["reports"] == []
+    listed = (await client.get("/api/staff")).json()
+    assert any(s["staffId"] == row["staffId"] and s["role"] == "crm" for s in listed)
+    executives = set((await client.get("/api/masters")).json().get("executives") or [])
+    assert "Neha CRM Desk" not in executives
+    assert executives == before
+    lead = await make_lead(client, "9700091099", "CRM Held", executive="Neha CRM Desk")
+    renamed = await client.put(f"/api/staff/{row['staffId']}", json={
+        "name": "Neha Renamed", "role": "crm"})
+    assert renamed.status_code == 409
+    assert "orphan" in renamed.json()["detail"]
+    still = await server.db.leads.find_one({"leadId": lead})
+    assert still["executive"] == "Neha CRM Desk"
+    await server.db.leads.update_one({"leadId": lead}, {"$set": {"executive": "Amit"}})
+    await client.delete(f"/api/staff/{row['staffId']}")
+    gone = (await client.get("/api/staff")).json()
+    assert all(s["staffId"] != row["staffId"] for s in gone)
