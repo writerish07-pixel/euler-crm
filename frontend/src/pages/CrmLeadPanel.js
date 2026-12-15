@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { get, put, post, apiErrorMessage } from "../lib/api";
-import { inr, todayISO } from "../lib/format";
+import { todayISO } from "../lib/format";
 import { Drawer, Button, Field, Input, Select, Card } from "../components/ui";
 import BookEnquiryDrawer from "./BookEnquiryDrawer";
 
@@ -161,25 +161,22 @@ export default function CrmLeadPanel({ leadId, onClose, onChanged }) {
               </div>
             </Card>
           )}
-          {owns && (
+          {owns && actions.canPayment && (
             <Card className="p-4 space-y-2" data-testid="crm-booking-money">
-              <div className="text-sm">Outstanding {inr(lead.customerOutstanding || 0)}</div>
-              {actions.canPayment && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
-                  <Field label="Amount"><Input data-testid="crm-pay-amount" value={pay.amount} onChange={(e) => setPay((p) => ({ ...p, amount: e.target.value }))} /></Field>
-                  <Field label="Mode">
-                    <Select value={pay.paymentMode} onChange={(e) => setPay((p) => ({ ...p, paymentMode: e.target.value }))}>
-                      <option>Cash</option>
-                      <option>UPI</option>
-                      <option>Cheque</option>
-                      <option>NEFT</option>
-                    </Select>
-                  </Field>
-                  <Field label="Reference"><Input value={pay.paymentReference} onChange={(e) => setPay((p) => ({ ...p, paymentReference: e.target.value }))} /></Field>
-                  <Field label="Date"><Input type="date" value={pay.date} onChange={(e) => setPay((p) => ({ ...p, date: e.target.value }))} /></Field>
-                  <Button data-testid="crm-pay" onClick={collect}>Record payment</Button>
-                </div>
-              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                <Field label="Amount"><Input data-testid="crm-pay-amount" value={pay.amount} onChange={(e) => setPay((p) => ({ ...p, amount: e.target.value }))} /></Field>
+                <Field label="Mode">
+                  <Select value={pay.paymentMode} onChange={(e) => setPay((p) => ({ ...p, paymentMode: e.target.value }))}>
+                    <option>Cash</option>
+                    <option>UPI</option>
+                    <option>Cheque</option>
+                    <option>NEFT</option>
+                  </Select>
+                </Field>
+                <Field label="Reference"><Input value={pay.paymentReference} onChange={(e) => setPay((p) => ({ ...p, paymentReference: e.target.value }))} /></Field>
+                <Field label="Date"><Input type="date" value={pay.date} onChange={(e) => setPay((p) => ({ ...p, date: e.target.value }))} /></Field>
+                <Button data-testid="crm-pay" onClick={collect}>Record payment</Button>
+              </div>
             </Card>
           )}
           {canUpdate && (

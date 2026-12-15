@@ -11,6 +11,7 @@ import {
   isTransientAuthError,
   bootAuthUser,
 } from "../lib/authStorage";
+import { readDeviceSession } from "../lib/deviceSession";
 
 const AuthCtx = createContext(null);
 export const useAuth = () => useContext(AuthCtx);
@@ -80,7 +81,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   const login = async (email, password) => {
-    const data = await post("/auth/login", { email, password });
+    const data = await post("/auth/login", { email, password, device: readDeviceSession() });
     writeStoredToken(data.token);
     applyUser(data.user);
     setSessionError("");
@@ -108,6 +109,8 @@ export function AuthProvider({ children }) {
   };
 
   const logout = () => {
+    // Best-effort: end this device on the server so Login Devices drops it.
+    post("/auth/logout", {}).catch(() => {});
     clearStoredToken();
     applyUser(null);
     window.location.href = "/login";

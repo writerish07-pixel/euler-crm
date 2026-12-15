@@ -40,6 +40,7 @@ import OemClaimDashboard from "./pages/OemClaimDashboard";
 import ClaimExceptions from "./pages/ClaimExceptions";
 import ERPProductionAudit from "./pages/ERPProductionAudit";
 import AuditLog from "./pages/AuditLog";
+import LoginDevices from "./pages/LoginDevices";
 import EditLog from "./pages/EditLog";
 import DealVerify from "./pages/DealVerify";
 import OemFinance from "./pages/OemFinance";
@@ -208,6 +209,7 @@ function AppRoutes() {
       <Route path="/claim-exceptions" element={P(<ClaimExceptions />, { ownerOnly: true })} />
       <Route path="/erp-audit" element={P(<ERPProductionAudit />, { ownerOnly: true })} />
       <Route path="/audit-log" element={P(<AuditLog />, { ownerOnly: true })} />
+      <Route path="/login-devices" element={P(<LoginDevices />, { ownerOnly: true })} />
       <Route path="/edit-log" element={P(<EditLog />, { salesOnly: true })} />
       <Route path="/deal-verify" element={P(<DealVerify />, { showroomDesk: true })} />
       <Route path="/price-list" element={P(<PriceList />, { salesOnly: true, fieldOk: true })} />

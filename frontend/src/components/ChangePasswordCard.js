@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { KeyRound } from "lucide-react";
 import { toast } from "sonner";
 import { post, apiErrorMessage } from "../lib/api";
+import { writeStoredToken } from "../lib/authStorage";
 import { useAuth } from "../context/AuthContext";
 import { Card, Button, Field, Input } from "./ui";
 
@@ -22,11 +23,14 @@ export default function ChangePasswordCard({ compact = false, onSaved }) {
     }
     setPwBusy(true);
     try {
-      await post("/auth/change-password", {
+      const res = await post("/auth/change-password", {
         currentPassword: pwForm.currentPassword,
         newPassword: pwForm.newPassword,
       });
-      toast.success("Password updated");
+      if (res?.token) writeStoredToken(res.token);
+      toast.success(res?.token
+        ? "Password updated · other devices signed out"
+        : "Password updated — sign in again on every device");
       setPwForm({ currentPassword: "", newPassword: "", confirmPassword: "" });
       if (onSaved) onSaved();
     } catch (e) {

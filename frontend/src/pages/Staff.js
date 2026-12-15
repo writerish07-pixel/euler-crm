@@ -45,9 +45,11 @@ export default function Staff() {
       const res = await del(`/staff/${r.staffId}`);
       const n = res?.reassignedCount || 0;
       const to = res?.reassignedTo || "Showroom Admin";
-      toast.success(n
+      const base = n
         ? `Removed · ${n} lead${n === 1 ? "" : "s"} → ${to}`
-        : "Removed");
+        : "Removed";
+      if (res?.loginRemoved) toast.success(`${base} · login ended on every device`);
+      else toast.success(`${base} · no matching Settings login found`);
       load();
     } catch (e) { toast.error(apiErrorMessage(e, "Could not remove")); }
   };

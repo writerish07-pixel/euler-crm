@@ -3439,6 +3439,24 @@ def _strip_deal_verify_for_viewer(lead: dict, user) -> dict:
     return out
 
 
+CRM_MONEY_STRIP_KEYS = {
+    "customerOutstanding", "excessReceived", "totalReceived", "amountPayable",
+    "exShowroomPrice", "onRoadPrice", "bookingAmount", "discount",
+    "additionalDiscount", "rtoCharges", "insuranceAmount", "dealerMarginNetExGst",
+    "dealerTotalEarnings", "listPrice", "quotedPrice", "finalPrice",
+}
+
+
+def _crm_safe_lead(lead: dict) -> dict:
+    """CRM may update enquiry/booking on a thread — never see showroom pricing or excess."""
+    if not lead:
+        return lead
+    out = _staff_safe_lead(lead)
+    for k in CRM_MONEY_STRIP_KEYS:
+        out.pop(k, None)
+    return out
+
+
 def _lead_for_viewer(lead: dict, user) -> dict:
     if not lead:
         return lead
@@ -3449,6 +3467,8 @@ def _lead_for_viewer(lead: dict, user) -> dict:
     role = ((user or {}).get("role") or "").strip().lower()
     if role in authmod.FIELD_ROLES:
         return _field_safe_lead(lead)
+    if role == "crm":
+        return _strip_deal_verify_for_viewer(_crm_safe_lead(lead), user)
     if role != "owner":
         lead = _staff_safe_lead(lead)
     return _strip_deal_verify_for_viewer(lead, user)
@@ -4986,7 +5006,7 @@ async def crm_dashboard(user=Depends(current_user)):
     """WhatsApp replies to handle, plus bookings this CRM login converted.
 
     The desk shows WhatsApp replies and the bookings this login converted.
-    Executive excess and showroom-wide excess stay off this desk.
+    Excess, outstanding, and showroom pricing stay off this desk.
     """
     if not _is_crm(user):
         raise HTTPException(403, "CRM desk is for the CRM login.")
@@ -4994,22 +5014,15 @@ async def crm_dashboard(user=Depends(current_user)):
     threads = [_thread_view(t, now) for t in await _visible_threads(user)]
     needs = [t for t in threads if t.get("needsReply")]
     bookings = []
-    outstanding = 0.0
-    excess = 0.0
     async for lead in db.leads.find({"bookingDate": {"$gt": ""}}, {
         "leadId": 1, "customerName": 1, "mobile": 1, "executive": 1,
         "previousExecutive": 1, "interestedModel": 1, "variant": 1,
-        "bookingDate": 1, "customerOutstanding": 1, "excessReceived": 1,
-        "currentStatus": 1, "accountStatus": 1, "_id": 0,
+        "bookingDate": 1, "currentStatus": 1, "accountStatus": 1, "_id": 0,
     }):
         if not _executive_name_matches(user, lead.get("executive")):
             continue
         if not _is_booked(lead):
             continue
-        owed = ce.round2(ce.num(lead.get("customerOutstanding")))
-        extra = ce.round2(ce.num(lead.get("excessReceived")))
-        outstanding = ce.round2(outstanding + max(0.0, owed))
-        excess = ce.round2(excess + max(0.0, extra))
         bookings.append({
             "leadId": lead.get("leadId"),
             "customerName": lead.get("customerName") or "",
@@ -5019,8 +5032,6 @@ async def crm_dashboard(user=Depends(current_user)):
             "interestedModel": lead.get("interestedModel") or "",
             "variant": lead.get("variant") or "",
             "bookingDate": lead.get("bookingDate") or "",
-            "customerOutstanding": owed,
-            "excessReceived": extra,
             "currentStatus": lead.get("currentStatus") or "",
         })
     bookings.sort(key=lambda r: str(r.get("bookingDate") or ""), reverse=True)
@@ -5032,8 +5043,6 @@ async def crm_dashboard(user=Depends(current_user)):
         "waiting": needs[:40],
         "bookings": bookings,
         "bookingCount": len(bookings),
-        "customerOutstanding": outstanding,
-        "excessReceived": excess,
     }
 
 
@@ -17467,13 +17476,25 @@ async def update_staff(staff_id: str, body: StaffIn, act=Depends(actor)):
             raise HTTPException(
                 409, f"{n} lead(s) are assigned to '{existing.get('name')}'. Renaming would "
                      f"orphan them — set this person Inactive and add the new name instead.")
+    was_active = str(existing.get("status") or "Active").strip().lower() == "active"
+    now_inactive = str(data.get("status") or "Active").strip().lower() != "active"
     await db.staff.update_one({"staffId": staff_id}, {"$set": data})
+    login_cut = {}
+    if was_active and now_inactive:
+        # Staff row stays for history; every signed-in device dies now.
+        login_cut = await _cut_access_for_inactive_staff({**existing, **data})
     await write_audit(act, "update", "staff",
                       old={"mobile": existing.get("mobile"), "role": existing.get("role"),
-                           "monthlyTarget": existing.get("monthlyTarget")},
+                           "monthlyTarget": existing.get("monthlyTarget"),
+                           "status": existing.get("status")},
                       new={"mobile": data["mobile"], "role": data["role"],
-                           "monthlyTarget": data["monthlyTarget"]})
-    return clean(await db.staff.find_one({"staffId": staff_id}))
+                           "monthlyTarget": data["monthlyTarget"],
+                           "status": data.get("status"),
+                           "loginCut": login_cut.get("loginCut") or False})
+    out = clean(await db.staff.find_one({"staffId": staff_id}))
+    if login_cut.get("loginCut"):
+        out["loginSessionsEnded"] = True
+    return out
 
 
 async def _showroom_admin_staff_name(*, excluding_staff_id="") -> str:
@@ -17614,34 +17635,73 @@ async def _reassign_staff_leads_to_showroom_admin(from_name: str, to_name: str, 
             "requestsPatched": patched}
 
 
-async def _remove_linked_login_for_staff(staff_row) -> bool:
-    """Drop the Settings login for this staff person (not owners).
+async def _find_linked_login_for_staff(staff_row):
+    """Resolve the Settings login for a Staff row (never the owner).
 
-    Prefer email match. If the Staff row has no email (common — login is User
-    ID only), take the unique non-owner user whose name folds to the staff name
-    so terminate still cuts app access.
+    Order: email → loginId matching the staff name → unique name fold.
+    Ambiguous name matches raise 409 so terminate cannot leave a live login.
     """
     import auth as authmod
-    user = None
     email = str((staff_row or {}).get("email") or "").strip().lower()
     if email and "@" in email:
         user = await db.users.find_one({"email": email})
-    if not user:
-        fold = _norm_name((staff_row or {}).get("name"))
-        if fold:
-            hits = []
-            async for u in db.users.find({}):
-                if str(u.get("role") or "").lower() == "owner":
-                    continue
-                if _norm_name(u.get("name")) == fold:
-                    hits.append(u)
-            if len(hits) == 1:
-                user = hits[0]
+        if user and str(user.get("role") or "").lower() != "owner":
+            return user
+    fold = _norm_name((staff_row or {}).get("name"))
+    if fold:
+        by_login = await db.users.find_one({"loginIdNorm": fold})
+        if by_login and str(by_login.get("role") or "").lower() != "owner":
+            return by_login
+        # Staff name typed as User ID with different spacing still folds the same.
+        hits = []
+        async for u in db.users.find({}):
+            if str(u.get("role") or "").lower() == "owner":
+                continue
+            if _norm_name(u.get("name")) == fold or authmod.norm_login_id(u.get("loginId")) == fold:
+                hits.append(u)
+        # De-dupe by userId
+        seen = set()
+        unique = []
+        for u in hits:
+            uid = u.get("userId")
+            if uid in seen:
+                continue
+            seen.add(uid)
+            unique.append(u)
+        if len(unique) == 1:
+            return unique[0]
+        if len(unique) > 1:
+            names = ", ".join(
+                str(u.get("loginId") or u.get("email") or u.get("name") or u.get("userId"))
+                for u in unique[:5])
+            raise HTTPException(
+                409,
+                f"Multiple logins match '{(staff_row or {}).get('name')}': {names}. "
+                f"Remove the correct login in Settings → User Accounts first, then terminate.")
+    return None
+
+
+async def _remove_linked_login_for_staff(staff_row) -> bool:
+    """Drop the Settings login for this staff person (not owners)."""
+    import auth as authmod
+    user = await _find_linked_login_for_staff(staff_row)
     if not user or str(user.get("role") or "").lower() == "owner":
         return False
     await authmod._remember_deleted_user(db, user)
+    await authmod.cut_user_access(db, user["userId"])
+    await authmod.purge_user_sessions(db, user["userId"])
     await db.users.delete_one({"userId": user["userId"]})
     return True
+
+
+async def _cut_access_for_inactive_staff(staff_row) -> dict:
+    """Inactive staff keep the Staff row but lose every live device session."""
+    import auth as authmod
+    user = await _find_linked_login_for_staff(staff_row)
+    if not user or str(user.get("role") or "").lower() == "owner":
+        return {"loginCut": False}
+    cut = await authmod.cut_user_access(db, user["userId"])
+    return {"loginCut": True, "userId": user["userId"], **cut}
 
 
 @api.delete("/staff/{staff_id}", dependencies=[Depends(owner_only)])
@@ -17677,8 +17737,18 @@ async def delete_staff(staff_id: str, act=Depends(actor)):
                 f"{n} lead(s) are assigned to '{from_name}'. Add an Active Showroom "
                 f"Admin on Staff & Reports first, then delete — those leads move to them.")
         reassigned = await _reassign_staff_leads_to_showroom_admin(from_name, to_name, act)
+    # Resolve login before deleting the staff row so an ambiguous match 409
+    # cannot leave the person half-removed.
+    linked_login = await _find_linked_login_for_staff(existing)
     await db.staff.delete_one({"staffId": staff_id})
-    login_removed = await _remove_linked_login_for_staff(existing)
+    login_removed = False
+    if linked_login and str(linked_login.get("role") or "").lower() != "owner":
+        import auth as authmod
+        await authmod._remember_deleted_user(db, linked_login)
+        await authmod.cut_user_access(db, linked_login["userId"])
+        await authmod.purge_user_sessions(db, linked_login["userId"])
+        await db.users.delete_one({"userId": linked_login["userId"]})
+        login_removed = True
     await write_audit(
         act, "delete", "staff",
         old={"staffId": staff_id, "name": from_name, "role": existing.get("role")},
