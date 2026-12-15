@@ -79,10 +79,16 @@ async def test_login_creates_session_and_owner_sees_multi_device(client):
     # Every Settings login is listed — including people who have never signed in.
     assert body["userCount"] >= 2
     assert body["accountCount"] >= body["userCount"]
+    assert "onlineCount" in body
+    assert body.get("polledAt")
     row = next(a for a in accounts if a["userId"] == uid)
     assert row["signedIn"] is True
+    assert row["online"] is True
+    assert row["presence"] in ("online", "signed_in")
     assert row["multiDevice"] is True
     assert row["sessionCount"] == 2
+    assert row.get("lastLoginAt")
+    assert row.get("lastLoginLabel")
     labels = {s["label"] for s in row["sessions"]}
     assert "Chrome on Android" in labels
     assert "Safari on iPhone" in labels
@@ -98,6 +104,7 @@ async def test_login_creates_session_and_owner_sees_multi_device(client):
     assert offline_row["signedIn"] is False
     assert offline_row["sessionCount"] == 0
     assert offline_row["sessions"] == []
+    assert offline_row["presence"] == "offline"
 
 
 @pytest.mark.asyncio
@@ -233,3 +240,71 @@ async def test_terminate_ambiguous_login_names_is_409(client):
     r = await client.delete(f"/api/staff/{staff.json()['staffId']}")
     assert r.status_code == 409, r.text
     assert "Multiple logins" in r.text
+
+
+@pytest.mark.asyncio
+async def test_ended_session_stays_in_history(client):
+    created = await client.post("/api/auth/users", json={
+        "name": "History Exec", "loginId": "history.exec", "password": "desk#441",
+        "role": "executive",
+    })
+    assert created.status_code == 200, created.text
+    uid = created.json()["userId"]
+    login = await client.post("/api/auth/login", json={
+        "email": "history.exec", "password": "desk#441",
+        "device": {"label": "Old phone", "userAgent": "OldPhone/1"},
+    })
+    assert login.status_code == 200, login.text
+    sid = login.json()["sessionId"]
+    token = login.json()["token"]
+
+    kicked = await client.delete(f"/api/auth/sessions/{sid}")
+    assert kicked.status_code == 200, kicked.text
+    dead = await client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert dead.status_code == 401
+
+    inventory = await client.get("/api/auth/sessions/all")
+    row = next(a for a in inventory.json()["accounts"] if a["userId"] == uid)
+    assert row["signedIn"] is False
+    assert row["presence"] == "offline"
+    assert row["lastLoginAt"]
+    assert row["lastLoginLabel"] == "Old phone"
+    assert any(s["sessionId"] == sid and s["presence"] == "signed_out" for s in row["history"])
+
+
+@pytest.mark.asyncio
+async def test_legacy_token_upgrades_to_visible_session(client):
+    """Old JWTs without jti still work — /auth/me must register the device."""
+    created = await client.post("/api/auth/users", json={
+        "name": "Legacy Exec", "loginId": "legacy.exec", "password": "desk#441",
+        "role": "executive",
+    })
+    assert created.status_code == 200, created.text
+    uid = created.json()["userId"]
+    row = await server.db.users.find_one({"userId": uid})
+    # Mint a pre-session token the way production used to.
+    import jwt
+    from datetime import datetime, timezone, timedelta
+    legacy = jwt.encode({
+        "sub": uid,
+        "email": row.get("email") or "",
+        "role": row["role"],
+        "name": row.get("name") or "",
+        "exp": datetime.now(timezone.utc) + timedelta(days=1),
+        "type": "access",
+    }, authmod._secret(), algorithm="HS256")
+
+    me = await client.get("/api/auth/me", headers={
+        "Authorization": f"Bearer {legacy}",
+        "User-Agent": "LegacyBrowser/99",
+    })
+    assert me.status_code == 200, me.text
+    assert me.json().get("sessionUpgraded") is True
+    assert me.json().get("token")
+    assert me.json().get("sessionId")
+
+    inventory = await client.get("/api/auth/sessions/all")
+    account = next(a for a in inventory.json()["accounts"] if a["userId"] == uid)
+    assert account["signedIn"] is True
+    assert account["sessionCount"] >= 1
+    assert account.get("lastLoginAt")

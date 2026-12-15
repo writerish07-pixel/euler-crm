@@ -274,6 +274,50 @@ def _device_label(platform="", user_agent="", label="") -> str:
     return f"{browser} on {device}"[:80]
 
 
+ONLINE_SECONDS = 5 * 60
+
+
+def _session_presence(row, *, now=None) -> str:
+    """online | signed_in | signed_out — Google-style presence for one device row."""
+    if str((row or {}).get("revokedAt") or "").strip():
+        return "signed_out"
+    last = str((row or {}).get("lastSeenAt") or (row or {}).get("createdAt") or "")
+    if not last:
+        return "signed_in"
+    try:
+        prev = datetime.fromisoformat(last.replace("Z", "+00:00"))
+        if prev.tzinfo is None:
+            prev = prev.replace(tzinfo=timezone.utc)
+        ref = now or datetime.now(timezone.utc)
+        if (ref - prev).total_seconds() <= ONLINE_SECONDS:
+            return "online"
+    except Exception:
+        pass
+    return "signed_in"
+
+
+def _session_public(row, *, now=None) -> dict:
+    presence = _session_presence(row, now=now)
+    return {
+        "sessionId": row.get("sessionId") or "",
+        "userId": row.get("userId") or "",
+        "name": row.get("name") or "",
+        "loginId": row.get("loginId") or "",
+        "email": _display_email(row.get("email")),
+        "role": row.get("role") or "",
+        "label": row.get("label") or "",
+        "platform": row.get("platform") or "",
+        "userAgent": row.get("userAgent") or "",
+        "ip": row.get("ip") or "",
+        "createdAt": row.get("createdAt") or "",
+        "lastSeenAt": row.get("lastSeenAt") or "",
+        "revokedAt": row.get("revokedAt") or "",
+        "current": bool(row.get("current")),
+        "live": presence in ("online", "signed_in"),
+        "presence": presence,
+    }
+
+
 async def create_login_session(db, user, request: Optional[Request] = None, device=None):
     """Record a device login and return (token, session_id)."""
     device = device or {}
@@ -283,6 +327,7 @@ async def create_login_session(db, user, request: Optional[Request] = None, devi
     ua = str(device.get("userAgent") or (request.headers.get("user-agent") if request else "") or "")[:400]
     platform = str(device.get("platform") or "")[:80]
     label = _device_label(platform, ua, device.get("label") or "")
+    ip = _client_ip(request)
     doc = {
         "sessionId": sid,
         "userId": user["userId"],
@@ -293,13 +338,26 @@ async def create_login_session(db, user, request: Optional[Request] = None, devi
         "label": label,
         "platform": platform,
         "userAgent": ua,
-        "ip": _client_ip(request),
+        "ip": ip,
         "createdAt": now,
         "lastSeenAt": now,
         "revokedAt": "",
         "tokenVersion": tv,
     }
     await db[SESSIONS].insert_one(doc)
+    # Last-login stamp on the user so offline accounts still show when/where.
+    try:
+        await db.users.update_one(
+            {"userId": user["userId"]},
+            {"$set": {
+                "lastLoginAt": now,
+                "lastLoginIp": ip,
+                "lastLoginLabel": label,
+                "lastLoginUserAgent": ua,
+            }},
+        )
+    except Exception:
+        log.exception("lastLogin stamp failed for %s", user.get("userId"))
     return token, sid
 
 
@@ -488,24 +546,6 @@ def _public_session_user(u) -> dict:
     }
 
 
-def _session_public(row) -> dict:
-    return {
-        "sessionId": row.get("sessionId") or "",
-        "userId": row.get("userId") or "",
-        "name": row.get("name") or "",
-        "loginId": row.get("loginId") or "",
-        "email": _display_email(row.get("email")),
-        "role": row.get("role") or "",
-        "label": row.get("label") or "",
-        "platform": row.get("platform") or "",
-        "userAgent": row.get("userAgent") or "",
-        "ip": row.get("ip") or "",
-        "createdAt": row.get("createdAt") or "",
-        "lastSeenAt": row.get("lastSeenAt") or "",
-        "current": bool(row.get("current")),
-    }
-
-
 class ChangePasswordIn(BaseModel):
     currentPassword: str
     newPassword: str
@@ -547,7 +587,7 @@ def build_router(db):
             session = await db[SESSIONS].find_one({"sessionId": sid, "userId": user["userId"]})
             if not session or str(session.get("revokedAt") or "").strip():
                 raise HTTPException(401, "Session ended — sign in again")
-            # Touch lastSeen at most once a minute so inventory stays fresh.
+            # Touch lastSeen often so Login Devices flips Online in near-realtime.
             try:
                 last = str(session.get("lastSeenAt") or "")
                 now = datetime.now(timezone.utc)
@@ -555,17 +595,26 @@ def build_router(db):
                 if last:
                     try:
                         prev = datetime.fromisoformat(last.replace("Z", "+00:00"))
-                        touch = (now - prev).total_seconds() >= 60
+                        if prev.tzinfo is None:
+                            prev = prev.replace(tzinfo=timezone.utc)
+                        touch = (now - prev).total_seconds() >= 15
                     except Exception:
                         touch = True
                 if touch:
                     await db[SESSIONS].update_one(
                         {"sessionId": sid},
-                        {"$set": {"lastSeenAt": now.isoformat(), "ip": _client_ip(request) or session.get("ip") or ""}},
+                        {"$set": {
+                            "lastSeenAt": now.isoformat(),
+                            "ip": _client_ip(request) or session.get("ip") or "",
+                        }},
                     )
             except Exception:
                 log.exception("session lastSeen update failed for %s", sid)
             user["sessionId"] = sid
+        else:
+            # Pre-session JWTs still authenticate. Flag them so /auth/me can
+            # mint a real device session the owner can see and kick.
+            user["needsSession"] = True
         user.pop("_id", None)
         user.pop("passwordHash", None)
         user.pop("passwordPlain", None)
@@ -755,8 +804,55 @@ def build_router(db):
                 500, "Could not sign in. Ask the owner to reset this password in Settings.")
 
     @router.get("/me")
-    async def me(user=Depends(current_user)):
-        return await _with_service_access(db, user)
+    async def me(request: Request, user=Depends(current_user)):
+        """Return the signed-in user. Legacy tokens without a device session are
+        upgraded here so Login Devices sees the phone immediately."""
+        out = await _with_service_access(db, user)
+        if user.get("needsSession") or not user.get("sessionId"):
+            row = await db.users.find_one({"userId": user["userId"]})
+            if row:
+                ua = str(request.headers.get("user-agent") or "")[:400]
+                # Reuse a live session for this browser so /auth/me retries do not
+                # mint a new device row every few hundred milliseconds.
+                existing = await db[SESSIONS].find_one(
+                    {"userId": user["userId"], "revokedAt": {"$in": ["", None]}, "userAgent": ua},
+                )
+                if not existing and ua:
+                    existing = await db[SESSIONS].find_one(
+                        {"userId": user["userId"], "revokedAt": {"$in": ["", None]}},
+                    )
+                if existing:
+                    tv = int(row.get("tokenVersion") or 0)
+                    token, sid = create_token(
+                        row, session_id=existing["sessionId"], token_version=tv)
+                    await db[SESSIONS].update_one(
+                        {"sessionId": existing["sessionId"]},
+                        {"$set": {
+                            "lastSeenAt": datetime.now(timezone.utc).isoformat(),
+                            "ip": _client_ip(request) or existing.get("ip") or "",
+                            "userAgent": ua or existing.get("userAgent") or "",
+                            "label": existing.get("label") or _device_label("", ua, ""),
+                        }},
+                    )
+                    # Stamp last login if the user row never got one.
+                    if not row.get("lastLoginAt"):
+                        await db.users.update_one(
+                            {"userId": user["userId"]},
+                            {"$set": {
+                                "lastLoginAt": existing.get("lastSeenAt") or existing.get("createdAt") or datetime.now(timezone.utc).isoformat(),
+                                "lastLoginIp": existing.get("ip") or _client_ip(request),
+                                "lastLoginLabel": existing.get("label") or _device_label("", ua, ""),
+                                "lastLoginUserAgent": ua or existing.get("userAgent") or "",
+                            }},
+                        )
+                else:
+                    device = {"userAgent": ua, "platform": "", "label": ""}
+                    token, sid = await create_login_session(
+                        db, row, request=request, device=device)
+                out["token"] = token
+                out["sessionId"] = sid
+                out["sessionUpgraded"] = True
+        return out
 
     @router.post("/logout")
     async def logout(user=Depends(current_user)):
@@ -786,24 +882,43 @@ def build_router(db):
 
     @router.get("/sessions/all")
     async def list_all_sessions(user=Depends(owner_only)):
-        """Owner inventory of every Settings login and their live devices.
+        """Owner inventory — every Settings login, live devices, and past logins.
 
-        Every User Accounts row appears — not only people signed in right now —
-        so the owner can see which dashboards exist and kick any phone on them.
+        Like Google's device list: who signed in, on which phone/browser, when,
+        from where — including sessions that already ended.
         """
+        now = datetime.now(timezone.utc)
         users = await db.users.find({}, {"_id": 0, "passwordHash": 0, "passwordPlain": 0}).to_list(500)
-        rows = await db[SESSIONS].find(
-            {"revokedAt": {"$in": ["", None]}},
-            {"_id": 0},
-        ).sort("lastSeenAt", -1).to_list(1000)
-        by_user = {}
-        for row in rows:
+        # Live + recent history (ended sessions stay for the audit trail).
+        all_rows = await db[SESSIONS].find({}, {"_id": 0}).sort("lastSeenAt", -1).to_list(5000)
+        live_by_user = {}
+        hist_by_user = {}
+        for row in all_rows:
             uid = row.get("userId") or ""
-            by_user.setdefault(uid, []).append(_session_public(row))
+            pub = _session_public(row, now=now)
+            if pub.get("live"):
+                live_by_user.setdefault(uid, []).append(pub)
+            else:
+                bucket = hist_by_user.setdefault(uid, [])
+                if len(bucket) < 20:
+                    bucket.append(pub)
         accounts = []
         for u in users:
             uid = u.get("userId") or ""
-            sessions = by_user.pop(uid, [])
+            live = live_by_user.pop(uid, [])
+            history = hist_by_user.pop(uid, [])
+            online = any(s.get("presence") == "online" for s in live)
+            last_login_at = u.get("lastLoginAt") or ""
+            last_login_label = u.get("lastLoginLabel") or ""
+            last_login_ip = u.get("lastLoginIp") or ""
+            last_login_ua = u.get("lastLoginUserAgent") or ""
+            # Prefer the freshest live/history row when the user stamp is empty.
+            tip = (live + history)[:1]
+            if tip and (not last_login_at or str(tip[0].get("lastSeenAt") or "") > str(last_login_at)):
+                last_login_at = tip[0].get("lastSeenAt") or tip[0].get("createdAt") or last_login_at
+                last_login_label = tip[0].get("label") or last_login_label
+                last_login_ip = tip[0].get("ip") or last_login_ip
+                last_login_ua = tip[0].get("userAgent") or last_login_ua
             accounts.append({
                 "userId": uid,
                 "name": u.get("name") or "",
@@ -811,16 +926,25 @@ def build_router(db):
                 "email": _display_email(u.get("email")),
                 "role": u.get("role") or "",
                 "passwordChangedAt": u.get("passwordChangedAt") or "",
-                "sessionCount": len(sessions),
-                "signedIn": len(sessions) > 0,
-                "multiDevice": len(sessions) > 1,
-                "sessions": sessions,
+                "sessionCount": len(live),
+                "historyCount": len(history),
+                "signedIn": len(live) > 0,
+                "online": online,
+                "presence": "online" if online else ("signed_in" if live else "offline"),
+                "multiDevice": len(live) > 1,
+                "sessions": live,
+                "history": history,
+                "lastLoginAt": last_login_at,
+                "lastLoginLabel": last_login_label,
+                "lastLoginIp": last_login_ip,
+                "lastLoginUserAgent": last_login_ua,
             })
-        # Orphan sessions (user row deleted mid-flight) still show so they can be kicked.
-        for uid, sessions in by_user.items():
+        for uid, live in live_by_user.items():
             if not uid:
                 continue
-            head = sessions[0] if sessions else {}
+            history = hist_by_user.pop(uid, [])
+            head = live[0] if live else {}
+            online = any(s.get("presence") == "online" for s in live)
             accounts.append({
                 "userId": uid,
                 "name": head.get("name") or "(removed login)",
@@ -828,25 +952,35 @@ def build_router(db):
                 "email": head.get("email") or "",
                 "role": head.get("role") or "",
                 "passwordChangedAt": "",
-                "sessionCount": len(sessions),
+                "sessionCount": len(live),
+                "historyCount": len(history),
                 "signedIn": True,
-                "multiDevice": len(sessions) > 1,
-                "sessions": sessions,
+                "online": online,
+                "presence": "online" if online else "signed_in",
+                "multiDevice": len(live) > 1,
+                "sessions": live,
+                "history": history,
+                "lastLoginAt": head.get("lastSeenAt") or head.get("createdAt") or "",
+                "lastLoginLabel": head.get("label") or "",
+                "lastLoginIp": head.get("ip") or "",
+                "lastLoginUserAgent": head.get("userAgent") or "",
             })
         accounts.sort(key=lambda a: (
-            0 if a.get("signedIn") else 1,
+            0 if a.get("online") else (1 if a.get("signedIn") else 2),
             -int(a.get("sessionCount") or 0),
             str(a.get("name") or "").lower(),
             str(a.get("loginId") or "").lower(),
         ))
-        signed_in = [a for a in accounts if a.get("signedIn")]
+        live_total = sum(int(a.get("sessionCount") or 0) for a in accounts)
         return {
             "accounts": accounts,
-            "sessionCount": len(rows),
+            "sessionCount": live_total,
             "accountCount": len(accounts),
             "userCount": len(users),
-            "signedInCount": len(signed_in),
+            "signedInCount": len([a for a in accounts if a.get("signedIn")]),
+            "onlineCount": len([a for a in accounts if a.get("online")]),
             "multiDeviceCount": len([a for a in accounts if a.get("multiDevice")]),
+            "polledAt": now.isoformat(),
         }
 
     @router.delete("/sessions/{session_id}")
