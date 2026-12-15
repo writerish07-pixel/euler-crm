@@ -21,8 +21,16 @@ export function AuthProvider({ children }) {
   const [sessionError, setSessionError] = useState("");
 
   const applyUser = (next) => {
-    setUser(next);
-    if (next) writeCachedUser(next);
+    if (next && next.token) {
+      writeStoredToken(next.token);
+    }
+    const clean = next ? { ...next } : next;
+    if (clean) {
+      delete clean.token;
+      delete clean.sessionUpgraded;
+    }
+    setUser(clean);
+    if (clean) writeCachedUser(clean);
     else clearCachedUser();
   };
 

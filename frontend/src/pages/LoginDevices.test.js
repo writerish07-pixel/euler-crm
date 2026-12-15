@@ -19,40 +19,41 @@ jest.mock("../lib/api", () => ({
 
 import LoginDevices from "./LoginDevices";
 
-test("Login Devices lists every Settings login including offline ones", async () => {
+test("Login Devices shows live and past devices with presence", async () => {
   mockGet.mockResolvedValue({
-    sessionCount: 2,
-    accountCount: 3,
-    userCount: 3,
+    sessionCount: 1,
+    accountCount: 2,
+    userCount: 2,
     signedInCount: 1,
-    multiDeviceCount: 1,
+    onlineCount: 1,
+    multiDeviceCount: 0,
+    polledAt: "2026-12-15T10:00:00+00:00",
     accounts: [
       {
         userId: "u1",
         name: "Amit",
         loginId: "amit",
         role: "executive",
-        sessionCount: 2,
+        sessionCount: 1,
+        historyCount: 1,
         signedIn: true,
-        multiDevice: true,
+        online: true,
+        presence: "online",
+        multiDevice: false,
+        lastLoginAt: "2026-12-15T10:00:00+00:00",
+        lastLoginLabel: "Chrome on Android",
+        lastLoginIp: "1.1.1.1",
         sessions: [
           { sessionId: "s1", userId: "u1", label: "Chrome on Android", ip: "1.1.1.1",
             lastSeenAt: "2026-12-15T10:00:00+00:00", createdAt: "2026-12-15T09:00:00+00:00",
-            userAgent: "Android Chrome" },
-          { sessionId: "s2", userId: "u1", label: "Safari on iPhone", ip: "2.2.2.2",
-            lastSeenAt: "2026-12-15T11:00:00+00:00", createdAt: "2026-12-15T09:30:00+00:00",
-            userAgent: "iPhone Safari" },
+            userAgent: "Android Chrome", presence: "online", live: true },
         ],
-      },
-      {
-        userId: "u2",
-        name: "Owner",
-        loginId: "owner",
-        role: "owner",
-        sessionCount: 0,
-        signedIn: false,
-        multiDevice: false,
-        sessions: [],
+        history: [
+          { sessionId: "s0", userId: "u1", label: "Safari on iPhone", ip: "2.2.2.2",
+            lastSeenAt: "2026-12-14T11:00:00+00:00", createdAt: "2026-12-14T09:30:00+00:00",
+            revokedAt: "2026-12-14T12:00:00+00:00",
+            userAgent: "iPhone Safari", presence: "signed_out", live: false },
+        ],
       },
       {
         userId: "u3",
@@ -60,9 +61,14 @@ test("Login Devices lists every Settings login including offline ones", async ()
         loginId: "crm.desk",
         role: "crm",
         sessionCount: 0,
+        historyCount: 0,
         signedIn: false,
+        online: false,
+        presence: "offline",
         multiDevice: false,
+        lastLoginAt: "",
         sessions: [],
+        history: [],
       },
     ],
   });
@@ -77,11 +83,10 @@ test("Login Devices lists every Settings login including offline ones", async ()
   expect(host.textContent).toMatch(/Amit/);
   expect(host.textContent).toMatch(/Chrome on Android/);
   expect(host.textContent).toMatch(/Safari on iPhone/);
-  expect(host.textContent).toMatch(/2 devices/);
+  expect(host.textContent).toMatch(/Online/);
+  expect(host.textContent).toMatch(/Signed out/);
   expect(host.textContent).toMatch(/CRM Desk/);
-  expect(host.textContent).toMatch(/Not signed in/);
-  expect(host.textContent).toMatch(/Offline/);
-  expect(host.textContent).toMatch(/All logins/);
+  expect(host.textContent).toMatch(/No sign-in recorded yet/);
   expect(mockGet).toHaveBeenCalledWith("/auth/sessions/all");
   await act(async () => { root.unmount(); });
   host.remove();

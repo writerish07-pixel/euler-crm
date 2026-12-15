@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { MonitorSmartphone, RefreshCw, LogOut, ShieldAlert } from "lucide-react";
+import { MonitorSmartphone, RefreshCw, LogOut, ShieldAlert, History } from "lucide-react";
 import { toast } from "sonner";
 import { get, del, post, apiErrorMessage } from "../lib/api";
 import { fmtDate } from "../lib/format";
 import { PageHeader, Table, Badge, Button, Card } from "../components/ui";
+
+const POLL_MS = 5000;
 
 const when = (iso) => {
   if (!iso) return "—";
@@ -22,20 +24,47 @@ const roleLabel = (role) => {
   return role || "—";
 };
 
+const presenceBadge = (presence) => {
+  if (presence === "online") {
+    return <Badge tone="bg-emerald-50 text-emerald-800 ring-emerald-600/20">Online</Badge>;
+  }
+  if (presence === "signed_in") {
+    return <Badge tone="bg-amber-50 text-amber-800 ring-amber-600/20">Signed in</Badge>;
+  }
+  if (presence === "signed_out") {
+    return <Badge tone="bg-slate-100 text-slate-600 ring-slate-500/20">Signed out</Badge>;
+  }
+  return <Badge tone="bg-slate-100 text-slate-600 ring-slate-500/20">Offline</Badge>;
+};
+
 export default function LoginDevices() {
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState("");
+  const [showHistory, setShowHistory] = useState(true);
 
-  const load = useCallback(() => {
+  const load = useCallback((quiet = false) => {
     return get("/auth/sessions/all")
       .then(setData)
       .catch((e) => {
-        setData(null);
-        toast.error(apiErrorMessage(e, "Could not load login devices"));
+        if (!quiet) {
+          setData(null);
+          toast.error(apiErrorMessage(e, "Could not load login devices"));
+        }
       });
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  // Near-realtime: refresh while this page is open so a fresh sign-in appears Online.
+  useEffect(() => {
+    const id = window.setInterval(() => load(true), POLL_MS);
+    const onFocus = () => load(true);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [load]);
 
   const kickSession = async (sessionId) => {
     if (!window.confirm("End this device session now? That phone or browser will be signed out on the next request.")) {
@@ -73,57 +102,88 @@ export default function LoginDevices() {
   };
 
   const accounts = data?.accounts || [];
-  // One row per account; signed-in people expand to one row per device so every
-  // Settings login shows up even when nobody is on that phone yet.
   const rows = accounts.flatMap((a) => {
-    const sessions = a.sessions || [];
-    if (!sessions.length) {
-      return [{
-        rowKey: `user-${a.userId}`,
-        userId: a.userId,
-        accountName: a.name,
-        accountLoginId: a.loginId,
-        accountEmail: a.email,
-        accountRole: a.role,
-        multiDevice: false,
-        sessionCount: 0,
-        signedIn: false,
-        sessionId: "",
-        label: "",
-        ip: "",
-        userAgent: "",
-        lastSeenAt: "",
-        createdAt: "",
-      }];
-    }
-    return sessions.map((s) => ({
-      ...s,
-      rowKey: s.sessionId || `user-${a.userId}`,
+    const live = a.sessions || [];
+    const history = showHistory ? (a.history || []) : [];
+    const base = {
+      userId: a.userId,
       accountName: a.name,
       accountLoginId: a.loginId,
       accountEmail: a.email,
       accountRole: a.role,
       multiDevice: a.multiDevice,
       sessionCount: a.sessionCount,
+      accountPresence: a.presence,
+      lastLoginAt: a.lastLoginAt,
+      lastLoginLabel: a.lastLoginLabel,
+      lastLoginIp: a.lastLoginIp,
+    };
+    if (!live.length && !history.length) {
+      return [{
+        ...base,
+        rowKey: `user-${a.userId}`,
+        kind: "offline",
+        signedIn: false,
+        presence: "offline",
+        sessionId: "",
+        label: a.lastLoginLabel || "",
+        ip: a.lastLoginIp || "",
+        userAgent: a.lastLoginUserAgent || "",
+        lastSeenAt: a.lastLoginAt || "",
+        createdAt: "",
+        revokedAt: "",
+      }];
+    }
+    const liveRows = live.map((s) => ({
+      ...base,
+      ...s,
+      rowKey: `live-${s.sessionId}`,
+      kind: "live",
       signedIn: true,
     }));
+    const histRows = history.map((s) => ({
+      ...base,
+      ...s,
+      rowKey: `hist-${s.sessionId}`,
+      kind: "history",
+      signedIn: false,
+      multiDevice: false,
+    }));
+    return [...liveRows, ...histRows];
   });
 
   return (
     <div data-testid="login-devices-page">
       <PageHeader
         title="Login Devices"
-        subtitle="Owner · every Settings login and which phones or browsers are signed in on it"
-        actions={<Button data-testid="refresh-login-devices" onClick={load}><RefreshCw size={15} /> Refresh</Button>}
+        subtitle="Owner · every Settings login — live devices and past sign-ins, refreshed every few seconds"
+        actions={(
+          <div className="flex items-center gap-2">
+            <Button
+              variant="secondary"
+              data-testid="toggle-login-history"
+              onClick={() => setShowHistory((v) => !v)}
+            >
+              <History size={15} /> {showHistory ? "Hide past" : "Show past"}
+            </Button>
+            <Button data-testid="refresh-login-devices" onClick={() => load()}>
+              <RefreshCw size={15} /> Refresh
+            </Button>
+          </div>
+        )}
       />
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-5">
         <Card className="p-4">
           <div className="text-xs text-ink-faint uppercase tracking-wide">All logins</div>
           <div className="font-heading text-2xl font-extrabold text-ink mt-1">{data?.userCount ?? data?.accountCount ?? "—"}</div>
         </Card>
         <Card className="p-4">
-          <div className="text-xs text-ink-faint uppercase tracking-wide">Signed in now</div>
+          <div className="text-xs text-ink-faint uppercase tracking-wide">Online now</div>
+          <div className="font-heading text-2xl font-extrabold text-ink mt-1">{data?.onlineCount ?? "—"}</div>
+        </Card>
+        <Card className="p-4">
+          <div className="text-xs text-ink-faint uppercase tracking-wide">Signed in</div>
           <div className="font-heading text-2xl font-extrabold text-ink mt-1">{data?.signedInCount ?? "—"}</div>
         </Card>
         <Card className="p-4">
@@ -131,7 +191,7 @@ export default function LoginDevices() {
           <div className="font-heading text-2xl font-extrabold text-ink mt-1">{data?.sessionCount ?? "—"}</div>
         </Card>
         <Card className="p-4">
-          <div className="text-xs text-ink-faint uppercase tracking-wide">Multi-device logins</div>
+          <div className="text-xs text-ink-faint uppercase tracking-wide">Multi-device</div>
           <div className="font-heading text-2xl font-extrabold text-ink mt-1">{data?.multiDeviceCount ?? "—"}</div>
         </Card>
       </div>
@@ -139,8 +199,10 @@ export default function LoginDevices() {
       <Card className="p-3 mb-4 flex items-start gap-2">
         <ShieldAlert size={18} className="text-amber-600 mt-0.5 shrink-0" />
         <div className="text-xs text-ink-soft leading-relaxed">
-          Every User Accounts login is listed here — Owner, executive, CRM, accounts, and the rest.
-          Devices show after that person signs in. Terminate staff or Remove access also ends every device for them.
+          Online = used in the last 5 minutes. Signed in = token still live but idle.
+          Past rows are earlier phones/browsers that signed out or were kicked.
+          Anyone still on an old token is registered the next time their app talks to the server.
+          {data?.polledAt ? ` · Updated ${when(data.polledAt)}` : ""}
         </div>
       </Card>
 
@@ -165,52 +227,74 @@ export default function LoginDevices() {
           },
           {
             key: "label",
-            label: "Device",
-            render: (r) => (
-              r.signedIn ? (
+            label: "Device / where",
+            render: (r) => {
+              const label = r.label || r.lastLoginLabel || "";
+              const ip = r.ip || r.lastLoginIp || "";
+              const ua = r.userAgent || "";
+              if (!label && !ip && r.kind === "offline") {
+                return <div className="text-sm text-ink-soft">No sign-in recorded yet</div>;
+              }
+              return (
                 <div className="text-sm">
                   <div className="flex items-center gap-1.5 font-medium">
                     <MonitorSmartphone size={14} className="text-ink-faint" />
-                    {r.label || "Unknown device"}
+                    {label || "Unknown device"}
                   </div>
-                  <div className="text-xs text-ink-faint mt-0.5">{r.ip || "No IP"} · {(r.userAgent || "").slice(0, 48) || "—"}</div>
+                  <div className="text-xs text-ink-faint mt-0.5">
+                    {ip || "No IP"}
+                    {ua ? ` · ${ua.slice(0, 48)}` : ""}
+                  </div>
                 </div>
-              ) : (
-                <div className="text-sm text-ink-soft">Not signed in</div>
-              )
-            ),
-          },
-          {
-            key: "multiDevice",
-            label: "Devices",
-            render: (r) => {
-              if (!r.signedIn) return <Badge tone="bg-slate-100 text-slate-600 ring-slate-500/20">Offline</Badge>;
-              if (r.multiDevice) {
-                return <Badge tone="bg-amber-50 text-amber-800 ring-amber-600/20">{r.sessionCount} devices</Badge>;
-              }
-              return <Badge>1 device</Badge>;
+              );
             },
           },
           {
-            key: "lastSeenAt",
-            label: "Last seen",
+            key: "presence",
+            label: "Status",
             render: (r) => (
-              r.signedIn ? (
-                <div className="text-xs">
-                  <div>{when(r.lastSeenAt)}</div>
-                  <div className="text-ink-faint">Signed in {when(r.createdAt)}</div>
-                </div>
-              ) : (
-                <span className="text-xs text-ink-faint">—</span>
-              )
+              <div className="space-y-1">
+                {presenceBadge(r.presence || r.accountPresence || "offline")}
+                {r.multiDevice && r.kind === "live" ? (
+                  <div><Badge tone="bg-amber-50 text-amber-800 ring-amber-600/20">{r.sessionCount} devices</Badge></div>
+                ) : null}
+              </div>
             ),
+          },
+          {
+            key: "lastSeenAt",
+            label: "When",
+            render: (r) => {
+              if (r.kind === "history") {
+                return (
+                  <div className="text-xs">
+                    <div>Last seen {when(r.lastSeenAt)}</div>
+                    <div className="text-ink-faint">Signed in {when(r.createdAt)}</div>
+                    <div className="text-ink-faint">Ended {when(r.revokedAt)}</div>
+                  </div>
+                );
+              }
+              if (r.kind === "live") {
+                return (
+                  <div className="text-xs">
+                    <div>Last seen {when(r.lastSeenAt)}</div>
+                    <div className="text-ink-faint">Signed in {when(r.createdAt)}</div>
+                  </div>
+                );
+              }
+              return (
+                <div className="text-xs">
+                  <div>Last login {when(r.lastLoginAt || r.lastSeenAt)}</div>
+                </div>
+              );
+            },
           },
           {
             key: "actions",
             label: "",
             render: (r) => (
               <div className="flex flex-wrap gap-2 justify-end">
-                {r.signedIn && r.sessionId ? (
+                {r.kind === "live" && r.sessionId ? (
                   <Button
                     variant="secondary"
                     data-testid={`kick-session-${r.sessionId}`}
@@ -220,7 +304,7 @@ export default function LoginDevices() {
                     <LogOut size={14} /> End device
                   </Button>
                 ) : null}
-                {r.signedIn && r.multiDevice ? (
+                {r.kind === "live" && r.multiDevice ? (
                   <Button
                     variant="secondary"
                     data-testid={`kick-all-${r.userId}`}
