@@ -85,6 +85,8 @@ EXTERNAL_ROLE_PATHS = {
     "oem_finance": (
         "/api/auth/me",
         "/api/auth/change-password",
+        "/api/auth/logout",
+        "/api/auth/sessions/heartbeat",
         "/api/reports/oem-finance",
         # Counts + finance totals for a month/year. No contacts, no dealer commercials.
         "/api/reports/oem-monthly",
@@ -93,6 +95,8 @@ EXTERNAL_ROLE_PATHS = {
     "sip_accounts": (
         "/api/auth/me",
         "/api/auth/change-password",
+        "/api/auth/logout",
+        "/api/auth/sessions/heartbeat",
     ),
 }
 # Prefix allowlists for outside roles with many routes under one desk.
@@ -125,6 +129,8 @@ def external_deny_detail(role: str) -> str:
 _CRM_EXACT_PATHS = (
     "/api/auth/me",
     "/api/auth/change-password",
+    "/api/auth/logout",
+    "/api/auth/sessions/heartbeat",
     "/api/crm/dashboard",
     "/api/masters",
     "/api/whatsapp/threads",
@@ -318,6 +324,100 @@ def _session_public(row, *, now=None) -> dict:
     }
 
 
+def _device_fingerprint(user_id: str, user_agent: str = "") -> str:
+    raw = f"{user_id}|{str(user_agent or '').strip()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+async def _stamp_last_login(db, user_id: str, *, ip="", label="", user_agent="", when=""):
+    stamp = when or datetime.now(timezone.utc).isoformat()
+    try:
+        await db.users.update_one(
+            {"userId": user_id},
+            {"$set": {
+                "lastLoginAt": stamp,
+                "lastLoginIp": ip or "",
+                "lastLoginLabel": label or "",
+                "lastLoginUserAgent": (user_agent or "")[:400],
+            }},
+        )
+    except Exception:
+        log.exception("lastLogin stamp failed for %s", user_id)
+
+
+async def ensure_presence_session(db, user, request: Optional[Request] = None, device=None):
+    """Make sure this browser/phone has a live row the owner can see.
+
+    Works for new JWTs (jti) and for old tokens that never minted a session —
+    any API call from a staff mobile registers Online without needing a fresh
+    sign-in. Returns the session id.
+    """
+    device = device or {}
+    now = datetime.now(timezone.utc).isoformat()
+    ua = str(device.get("userAgent") or (request.headers.get("user-agent") if request else "") or "")[:400]
+    platform = str(device.get("platform") or "")[:80]
+    label = _device_label(platform, ua, device.get("label") or "")
+    ip = _client_ip(request)
+    uid = user["userId"]
+    fp = _device_fingerprint(uid, ua)
+    blocked = user.get("blockedDeviceFingerprints") or []
+    if fp and fp in blocked:
+        raise HTTPException(401, "Session ended — sign in again")
+    existing = await db[SESSIONS].find_one({
+        "userId": uid,
+        "deviceFingerprint": fp,
+        "revokedAt": {"$in": ["", None]},
+    })
+    if not existing and ua:
+        # Older rows minted before deviceFingerprint existed.
+        existing = await db[SESSIONS].find_one({
+            "userId": uid,
+            "userAgent": ua,
+            "revokedAt": {"$in": ["", None]},
+        })
+    if existing:
+        await db[SESSIONS].update_one(
+            {"sessionId": existing["sessionId"]},
+            {"$set": {
+                "lastSeenAt": now,
+                "ip": ip or existing.get("ip") or "",
+                "label": existing.get("label") or label,
+                "userAgent": ua or existing.get("userAgent") or "",
+                "deviceFingerprint": fp,
+                "platform": platform or existing.get("platform") or "",
+            }},
+        )
+        await _stamp_last_login(
+            db, uid, ip=ip or existing.get("ip") or "",
+            label=existing.get("label") or label,
+            user_agent=ua or existing.get("userAgent") or "",
+            when=now,
+        )
+        return existing["sessionId"]
+    sid = str(uuid.uuid4())
+    doc = {
+        "sessionId": sid,
+        "userId": uid,
+        "name": user.get("name") or "",
+        "loginId": user.get("loginId") or "",
+        "email": user.get("email") or "",
+        "role": user.get("role") or "",
+        "label": label,
+        "platform": platform,
+        "userAgent": ua,
+        "ip": ip,
+        "createdAt": now,
+        "lastSeenAt": now,
+        "revokedAt": "",
+        "tokenVersion": int(user.get("tokenVersion") or 0),
+        "deviceFingerprint": fp,
+        "presenceOnly": True,
+    }
+    await db[SESSIONS].insert_one(doc)
+    await _stamp_last_login(db, uid, ip=ip, label=label, user_agent=ua, when=now)
+    return sid
+
+
 async def create_login_session(db, user, request: Optional[Request] = None, device=None):
     """Record a device login and return (token, session_id)."""
     device = device or {}
@@ -328,6 +428,19 @@ async def create_login_session(db, user, request: Optional[Request] = None, devi
     platform = str(device.get("platform") or "")[:80]
     label = _device_label(platform, ua, device.get("label") or "")
     ip = _client_ip(request)
+    fp = _device_fingerprint(user["userId"], ua)
+    # A fresh password sign-in clears a prior End-device block for this phone.
+    if fp:
+        await db.users.update_one(
+            {"userId": user["userId"]},
+            {"$pull": {"blockedDeviceFingerprints": fp}},
+        )
+        # Collapse any presence-only row for this same phone into the real login.
+        await db[SESSIONS].update_many(
+            {"userId": user["userId"], "deviceFingerprint": fp,
+             "presenceOnly": True, "revokedAt": {"$in": ["", None]}},
+            {"$set": {"revokedAt": now}},
+        )
     doc = {
         "sessionId": sid,
         "userId": user["userId"],
@@ -343,21 +456,11 @@ async def create_login_session(db, user, request: Optional[Request] = None, devi
         "lastSeenAt": now,
         "revokedAt": "",
         "tokenVersion": tv,
+        "deviceFingerprint": fp,
+        "presenceOnly": False,
     }
     await db[SESSIONS].insert_one(doc)
-    # Last-login stamp on the user so offline accounts still show when/where.
-    try:
-        await db.users.update_one(
-            {"userId": user["userId"]},
-            {"$set": {
-                "lastLoginAt": now,
-                "lastLoginIp": ip,
-                "lastLoginLabel": label,
-                "lastLoginUserAgent": ua,
-            }},
-        )
-    except Exception:
-        log.exception("lastLogin stamp failed for %s", user.get("userId"))
+    await _stamp_last_login(db, user["userId"], ip=ip, label=label, user_agent=ua, when=now)
     return token, sid
 
 
@@ -601,20 +704,35 @@ def build_router(db):
                     except Exception:
                         touch = True
                 if touch:
+                    ua = str(request.headers.get("user-agent") or "")[:400]
+                    ip = _client_ip(request) or session.get("ip") or ""
                     await db[SESSIONS].update_one(
                         {"sessionId": sid},
                         {"$set": {
                             "lastSeenAt": now.isoformat(),
-                            "ip": _client_ip(request) or session.get("ip") or "",
+                            "ip": ip,
+                            "userAgent": ua or session.get("userAgent") or "",
+                            "deviceFingerprint": _device_fingerprint(user["userId"], ua or session.get("userAgent") or ""),
                         }},
+                    )
+                    await _stamp_last_login(
+                        db, user["userId"], ip=ip,
+                        label=session.get("label") or _device_label("", ua, ""),
+                        user_agent=ua or session.get("userAgent") or "",
+                        when=now.isoformat(),
                     )
             except Exception:
                 log.exception("session lastSeen update failed for %s", sid)
             user["sessionId"] = sid
         else:
-            # Pre-session JWTs still authenticate. Flag them so /auth/me can
-            # mint a real device session the owner can see and kick.
+            # Old phones still on a pre-session JWT: register presence on every
+            # API call so Login Devices shows Online without forcing a re-login.
             user["needsSession"] = True
+            try:
+                presence_id = await ensure_presence_session(db, user, request=request)
+                user["sessionId"] = presence_id
+            except Exception:
+                log.exception("presence session failed for %s", user.get("userId"))
         user.pop("_id", None)
         user.pop("passwordHash", None)
         user.pop("passwordPlain", None)
@@ -825,26 +943,24 @@ def build_router(db):
                     tv = int(row.get("tokenVersion") or 0)
                     token, sid = create_token(
                         row, session_id=existing["sessionId"], token_version=tv)
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    label = existing.get("label") or _device_label("", ua, "")
+                    ip = _client_ip(request) or existing.get("ip") or ""
                     await db[SESSIONS].update_one(
                         {"sessionId": existing["sessionId"]},
                         {"$set": {
-                            "lastSeenAt": datetime.now(timezone.utc).isoformat(),
-                            "ip": _client_ip(request) or existing.get("ip") or "",
+                            "lastSeenAt": now_iso,
+                            "ip": ip,
                             "userAgent": ua or existing.get("userAgent") or "",
-                            "label": existing.get("label") or _device_label("", ua, ""),
+                            "label": label,
+                            "presenceOnly": False,
+                            "deviceFingerprint": _device_fingerprint(
+                                user["userId"], ua or existing.get("userAgent") or ""),
                         }},
                     )
-                    # Stamp last login if the user row never got one.
-                    if not row.get("lastLoginAt"):
-                        await db.users.update_one(
-                            {"userId": user["userId"]},
-                            {"$set": {
-                                "lastLoginAt": existing.get("lastSeenAt") or existing.get("createdAt") or datetime.now(timezone.utc).isoformat(),
-                                "lastLoginIp": existing.get("ip") or _client_ip(request),
-                                "lastLoginLabel": existing.get("label") or _device_label("", ua, ""),
-                                "lastLoginUserAgent": ua or existing.get("userAgent") or "",
-                            }},
-                        )
+                    await _stamp_last_login(
+                        db, user["userId"], ip=ip, label=label,
+                        user_agent=ua or existing.get("userAgent") or "", when=now_iso)
                 else:
                     device = {"userAgent": ua, "platform": "", "label": ""}
                     token, sid = await create_login_session(
@@ -983,6 +1099,44 @@ def build_router(db):
             "polledAt": now.isoformat(),
         }
 
+    @router.post("/sessions/heartbeat")
+    async def session_heartbeat(request: Request, body: Optional[DeviceIn] = None,
+                                user=Depends(current_user)):
+        """Staff phones ping this while the app is open so Online stays live."""
+        device = body.model_dump() if body else {}
+        if not device.get("userAgent"):
+            device["userAgent"] = str(request.headers.get("user-agent") or "")
+        row = await db.users.find_one({"userId": user["userId"]})
+        if not row:
+            raise HTTPException(401, "User not found")
+        # current_user already touched / registered presence. Heartbeat refreshes
+        # device labels from the client and upgrades a legacy token when needed.
+        if user.get("needsSession"):
+            new_token, new_sid = await create_login_session(db, row, request=request, device=device)
+            return {"ok": True, "sessionId": new_sid, "token": new_token, "presence": "online"}
+        sid = str(user.get("sessionId") or "").strip()
+        if sid:
+            now = datetime.now(timezone.utc).isoformat()
+            ua = device.get("userAgent") or ""
+            ip = _client_ip(request)
+            label = _device_label(device.get("platform") or "", ua, device.get("label") or "")
+            patch = {
+                "lastSeenAt": now,
+                "ip": ip,
+                "userAgent": ua,
+                "platform": device.get("platform") or "",
+                "deviceFingerprint": _device_fingerprint(user["userId"], ua),
+            }
+            if label:
+                patch["label"] = label
+            await db[SESSIONS].update_one(
+                {"sessionId": sid, "userId": user["userId"]}, {"$set": patch})
+            await _stamp_last_login(
+                db, user["userId"], ip=ip, label=label, user_agent=ua, when=now)
+            return {"ok": True, "sessionId": sid, "presence": "online"}
+        presence_id = await ensure_presence_session(db, row, request=request, device=device)
+        return {"ok": True, "sessionId": presence_id, "presence": "online"}
+
     @router.delete("/sessions/{session_id}")
     async def revoke_session(session_id: str, user=Depends(current_user)):
         """Kick one device. Owner may kick any account; others only their own."""
@@ -996,6 +1150,14 @@ def build_router(db):
             {"sessionId": sid},
             {"$set": {"revokedAt": datetime.now(timezone.utc).isoformat()}},
         )
+        fp = str(row.get("deviceFingerprint") or "").strip()
+        if not fp:
+            fp = _device_fingerprint(row.get("userId") or "", row.get("userAgent") or "")
+        if fp and row.get("userId"):
+            await db.users.update_one(
+                {"userId": row["userId"]},
+                {"$addToSet": {"blockedDeviceFingerprints": fp}},
+            )
         return {"ok": True, "sessionId": sid, "userId": row.get("userId")}
 
     @router.post("/sessions/revoke-all")

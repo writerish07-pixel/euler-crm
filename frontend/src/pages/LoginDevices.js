@@ -5,7 +5,7 @@ import { get, del, post, apiErrorMessage } from "../lib/api";
 import { fmtDate } from "../lib/format";
 import { PageHeader, Table, Badge, Button, Card } from "../components/ui";
 
-const POLL_MS = 5000;
+const POLL_MS = 2000;
 
 const when = (iso) => {
   if (!iso) return "—";
@@ -199,9 +199,9 @@ export default function LoginDevices() {
       <Card className="p-3 mb-4 flex items-start gap-2">
         <ShieldAlert size={18} className="text-amber-600 mt-0.5 shrink-0" />
         <div className="text-xs text-ink-soft leading-relaxed">
-          Online = used in the last 5 minutes. Signed in = token still live but idle.
-          Past rows are earlier phones/browsers that signed out or were kicked.
-          Anyone still on an old token is registered the next time their app talks to the server.
+          Online = this phone used the app in the last 5 minutes (staff mobiles ping every few seconds).
+          Signed in = still logged in but idle. Past = signed out or kicked.
+          Open any staff dashboard once after deploy — it registers automatically, even on an old login.
           {data?.polledAt ? ` · Updated ${when(data.polledAt)}` : ""}
         </div>
       </Card>
