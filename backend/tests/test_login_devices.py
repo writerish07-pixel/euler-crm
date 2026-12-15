@@ -74,13 +74,30 @@ async def test_login_creates_session_and_owner_sees_multi_device(client):
 
     inventory = await client.get("/api/auth/sessions/all")
     assert inventory.status_code == 200, inventory.text
-    accounts = inventory.json()["accounts"]
+    body = inventory.json()
+    accounts = body["accounts"]
+    # Every Settings login is listed — including people who have never signed in.
+    assert body["userCount"] >= 2
+    assert body["accountCount"] >= body["userCount"]
     row = next(a for a in accounts if a["userId"] == uid)
+    assert row["signedIn"] is True
     assert row["multiDevice"] is True
     assert row["sessionCount"] == 2
     labels = {s["label"] for s in row["sessions"]}
     assert "Chrome on Android" in labels
     assert "Safari on iPhone" in labels
+    # A login with no live session still appears as offline.
+    offline = await client.post("/api/auth/users", json={
+        "name": "Offline Exec", "loginId": "offline.exec", "password": "desk#441",
+        "role": "executive",
+    })
+    assert offline.status_code == 200, offline.text
+    offline_id = offline.json()["userId"]
+    again = await client.get("/api/auth/sessions/all")
+    offline_row = next(a for a in again.json()["accounts"] if a["userId"] == offline_id)
+    assert offline_row["signedIn"] is False
+    assert offline_row["sessionCount"] == 0
+    assert offline_row["sessions"] == []
 
 
 @pytest.mark.asyncio
