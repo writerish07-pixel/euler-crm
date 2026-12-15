@@ -205,13 +205,23 @@ def password_matches(pw, user) -> bool:
     return False
 
 
-def create_token(user):
+SESSIONS = "user_sessions"
+
+
+def create_token(user, *, session_id: str = "", token_version: int = 0):
+    """Mint an access JWT. `jti` is the live session row; `tv` must match users.tokenVersion."""
+    sid = str(session_id or "").strip() or str(uuid.uuid4())
     payload = {
-        "sub": user["userId"], "email": user.get("email") or "", "role": user["role"],
-        "name": user.get("name", ""), "exp": datetime.now(timezone.utc) + timedelta(days=7),
+        "sub": user["userId"],
+        "email": user.get("email") or "",
+        "role": user["role"],
+        "name": user.get("name", ""),
+        "exp": datetime.now(timezone.utc) + timedelta(days=7),
         "type": "access",
+        "jti": sid,
+        "tv": int(token_version if token_version is not None else (user.get("tokenVersion") or 0)),
     }
-    return jwt.encode(payload, _secret(), algorithm=JWT_ALGORITHM)
+    return jwt.encode(payload, _secret(), algorithm=JWT_ALGORITHM), sid
 
 
 def decode_token(token):
@@ -223,9 +233,135 @@ def decode_token(token):
         raise HTTPException(401, "Invalid token")
 
 
+def _client_ip(request: Optional[Request]) -> str:
+    if request is None:
+        return ""
+    forwarded = str(request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if forwarded:
+        return forwarded[:80]
+    if request.client and request.client.host:
+        return str(request.client.host)[:80]
+    return ""
+
+
+def _device_label(platform="", user_agent="", label="") -> str:
+    custom = str(label or "").strip()
+    if custom:
+        return custom[:80]
+    ua = str(user_agent or "")
+    plat = str(platform or "").strip()
+    browser = "Browser"
+    if "Edg/" in ua:
+        browser = "Edge"
+    elif "Chrome/" in ua and "Chromium" not in ua:
+        browser = "Chrome"
+    elif "Firefox/" in ua:
+        browser = "Firefox"
+    elif "Safari/" in ua and "Chrome/" not in ua:
+        browser = "Safari"
+    device = plat or "device"
+    low = ua.lower()
+    if "iphone" in low or "ipad" in low:
+        device = "iPhone" if "iphone" in low else "iPad"
+    elif "android" in low:
+        device = "Android"
+    elif "windows" in low:
+        device = "Windows"
+    elif "mac os" in low or "macintosh" in low:
+        device = "Mac"
+    elif "linux" in low:
+        device = "Linux"
+    return f"{browser} on {device}"[:80]
+
+
+async def create_login_session(db, user, request: Optional[Request] = None, device=None):
+    """Record a device login and return (token, session_id)."""
+    device = device or {}
+    now = datetime.now(timezone.utc).isoformat()
+    tv = int(user.get("tokenVersion") or 0)
+    token, sid = create_token(user, token_version=tv)
+    ua = str(device.get("userAgent") or (request.headers.get("user-agent") if request else "") or "")[:400]
+    platform = str(device.get("platform") or "")[:80]
+    label = _device_label(platform, ua, device.get("label") or "")
+    doc = {
+        "sessionId": sid,
+        "userId": user["userId"],
+        "name": user.get("name") or "",
+        "loginId": user.get("loginId") or "",
+        "email": user.get("email") or "",
+        "role": user.get("role") or "",
+        "label": label,
+        "platform": platform,
+        "userAgent": ua,
+        "ip": _client_ip(request),
+        "createdAt": now,
+        "lastSeenAt": now,
+        "revokedAt": "",
+        "tokenVersion": tv,
+    }
+    await db[SESSIONS].insert_one(doc)
+    return token, sid
+
+
+async def revoke_sessions_for_user(db, user_id: str, *, except_session: str = "") -> int:
+    """Mark every live session for this login as revoked. Returns how many were live."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return 0
+    now = datetime.now(timezone.utc).isoformat()
+    q = {"userId": uid, "revokedAt": {"$in": ["", None]}}
+    except_id = str(except_session or "").strip()
+    if except_id:
+        q["sessionId"] = {"$ne": except_id}
+    result = await db[SESSIONS].update_many(q, {"$set": {"revokedAt": now}})
+    return int(result.modified_count or 0)
+
+
+async def bump_token_version(db, user_id: str) -> int:
+    """Invalidate every JWT for this login (including legacy tokens without jti)."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return 0
+    row = await db.users.find_one({"userId": uid}, {"tokenVersion": 1})
+    nxt = int((row or {}).get("tokenVersion") or 0) + 1
+    await db.users.update_one({"userId": uid}, {"$set": {"tokenVersion": nxt}})
+    return nxt
+
+
+async def cut_user_access(db, user_id: str) -> dict:
+    """Hard cut: bump token version, revoke sessions, drop push endpoints."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return {"tokenVersion": 0, "sessionsRevoked": 0, "pushCleared": 0}
+    tv = await bump_token_version(db, uid)
+    revoked = await revoke_sessions_for_user(db, uid)
+    push_cleared = 0
+    try:
+        push = await db.push_subscriptions.delete_many({"userId": uid})
+        push_cleared = int(push.deleted_count or 0)
+    except Exception:
+        log.exception("clear push subscriptions failed for %s", uid)
+    return {"tokenVersion": tv, "sessionsRevoked": revoked, "pushCleared": push_cleared}
+
+
+async def purge_user_sessions(db, user_id: str) -> int:
+    uid = str(user_id or "").strip()
+    if not uid:
+        return 0
+    result = await db[SESSIONS].delete_many({"userId": uid})
+    return int(result.deleted_count or 0)
+
+
+class DeviceIn(BaseModel):
+    label: str = ""
+    platform: str = ""
+    userAgent: str = ""
+
+
 class LoginIn(BaseModel):
     email: str
     password: str
+    device: Optional[DeviceIn] = None
 
 
 class UserIn(BaseModel):
@@ -352,6 +488,24 @@ def _public_session_user(u) -> dict:
     }
 
 
+def _session_public(row) -> dict:
+    return {
+        "sessionId": row.get("sessionId") or "",
+        "userId": row.get("userId") or "",
+        "name": row.get("name") or "",
+        "loginId": row.get("loginId") or "",
+        "email": _display_email(row.get("email")),
+        "role": row.get("role") or "",
+        "label": row.get("label") or "",
+        "platform": row.get("platform") or "",
+        "userAgent": row.get("userAgent") or "",
+        "ip": row.get("ip") or "",
+        "createdAt": row.get("createdAt") or "",
+        "lastSeenAt": row.get("lastSeenAt") or "",
+        "current": bool(row.get("current")),
+    }
+
+
 class ChangePasswordIn(BaseModel):
     currentPassword: str
     newPassword: str
@@ -382,6 +536,36 @@ def build_router(db):
         user = await db.users.find_one({"userId": payload["sub"]})
         if not user:
             raise HTTPException(401, "User not found")
+        # Password reset / Sign out everywhere / terminate bumps this. Legacy
+        # tokens without `tv` are treated as version 0.
+        token_tv = int(payload.get("tv") or 0)
+        user_tv = int(user.get("tokenVersion") or 0)
+        if token_tv != user_tv:
+            raise HTTPException(401, "Session ended — sign in again")
+        sid = str(payload.get("jti") or "").strip()
+        if sid:
+            session = await db[SESSIONS].find_one({"sessionId": sid, "userId": user["userId"]})
+            if not session or str(session.get("revokedAt") or "").strip():
+                raise HTTPException(401, "Session ended — sign in again")
+            # Touch lastSeen at most once a minute so inventory stays fresh.
+            try:
+                last = str(session.get("lastSeenAt") or "")
+                now = datetime.now(timezone.utc)
+                touch = True
+                if last:
+                    try:
+                        prev = datetime.fromisoformat(last.replace("Z", "+00:00"))
+                        touch = (now - prev).total_seconds() >= 60
+                    except Exception:
+                        touch = True
+                if touch:
+                    await db[SESSIONS].update_one(
+                        {"sessionId": sid},
+                        {"$set": {"lastSeenAt": now.isoformat(), "ip": _client_ip(request) or session.get("ip") or ""}},
+                    )
+            except Exception:
+                log.exception("session lastSeen update failed for %s", sid)
+            user["sessionId"] = sid
         user.pop("_id", None)
         user.pop("passwordHash", None)
         user.pop("passwordPlain", None)
@@ -505,13 +689,32 @@ def build_router(db):
         return user
 
     @router.post("/login")
-    async def login(body: LoginIn):
+    async def login(body: LoginIn, request: Request):
         # The field is still called `email` so existing clients keep working, but
         # it now accepts a login ID or the person's unique name too.
         try:
             user = await find_user_for_login(db, body.email)
             if not user or not password_matches(body.password, user):
                 raise HTTPException(401, "Invalid user ID or password")
+            # Staff & Reports Inactive must not keep opening the app with a live password.
+            try:
+                fold = norm_login_id(user.get("name") or "")
+                email = str(user.get("email") or "").strip().lower()
+                staff_q = []
+                if fold:
+                    staff_q.append({"name": {"$regex": f"^{re.escape(str(user.get('name') or '').strip())}$", "$options": "i"}})
+                if email and "@" in email and not _is_placeholder_email(email):
+                    staff_q.append({"email": email})
+                if staff_q:
+                    staff = await db.staff.find_one({"$or": staff_q})
+                    if staff and str(staff.get("status") or "Active").strip().lower() != "active":
+                        raise HTTPException(
+                            401,
+                            "This login is inactive on Staff & Reports. Ask the owner to set it Active again.")
+            except HTTPException:
+                raise
+            except Exception:
+                log.exception("inactive staff login check failed")
             # Repair a missing hash or a missing loginIdNorm so the next sign-in
             # is a cheap indexed lookup.
             patch = {}
@@ -535,8 +738,15 @@ def build_router(db):
                 user.pop("passwordPlain", None)
             if update:
                 await db.users.update_one({"userId": user["userId"]}, update)
-            token = create_token(user)
-            return {"token": token, "user": await _with_service_access(db, _public_session_user(user))}
+            device = body.device.model_dump() if body.device else {}
+            if not device.get("userAgent"):
+                device["userAgent"] = str(request.headers.get("user-agent") or "")
+            token, sid = await create_login_session(db, user, request=request, device=device)
+            return {
+                "token": token,
+                "sessionId": sid,
+                "user": await _with_service_access(db, _public_session_user(user)),
+            }
         except HTTPException:
             raise
         except Exception:
@@ -548,14 +758,101 @@ def build_router(db):
     async def me(user=Depends(current_user)):
         return await _with_service_access(db, user)
 
+    @router.post("/logout")
+    async def logout(user=Depends(current_user)):
+        """End this device only. Other devices stay signed in."""
+        sid = str(user.get("sessionId") or "").strip()
+        if sid:
+            await db[SESSIONS].update_one(
+                {"sessionId": sid, "userId": user["userId"]},
+                {"$set": {"revokedAt": datetime.now(timezone.utc).isoformat()}},
+            )
+        return {"ok": True}
+
+    @router.get("/sessions")
+    async def list_my_sessions(user=Depends(current_user)):
+        """Devices this login is signed in on — including duplicates."""
+        rows = await db[SESSIONS].find(
+            {"userId": user["userId"], "revokedAt": {"$in": ["", None]}},
+            {"_id": 0},
+        ).sort("lastSeenAt", -1).to_list(100)
+        current = str(user.get("sessionId") or "")
+        out = []
+        for row in rows:
+            row = dict(row)
+            row["current"] = row.get("sessionId") == current
+            out.append(_session_public(row))
+        return {"sessions": out, "count": len(out), "multiDevice": len(out) > 1}
+
+    @router.get("/sessions/all")
+    async def list_all_sessions(user=Depends(owner_only)):
+        """Owner inventory of every live login across the dealership."""
+        rows = await db[SESSIONS].find(
+            {"revokedAt": {"$in": ["", None]}},
+            {"_id": 0},
+        ).sort("lastSeenAt", -1).to_list(1000)
+        by_user = {}
+        for row in rows:
+            uid = row.get("userId") or ""
+            by_user.setdefault(uid, []).append(_session_public(row))
+        accounts = []
+        for uid, sessions in by_user.items():
+            head = sessions[0] if sessions else {}
+            accounts.append({
+                "userId": uid,
+                "name": head.get("name") or "",
+                "loginId": head.get("loginId") or "",
+                "email": head.get("email") or "",
+                "role": head.get("role") or "",
+                "sessionCount": len(sessions),
+                "multiDevice": len(sessions) > 1,
+                "sessions": sessions,
+            })
+        accounts.sort(key=lambda a: (-int(a.get("sessionCount") or 0), str(a.get("name") or "").lower()))
+        return {
+            "accounts": accounts,
+            "sessionCount": len(rows),
+            "accountCount": len(accounts),
+            "multiDeviceCount": len([a for a in accounts if a.get("multiDevice")]),
+        }
+
+    @router.delete("/sessions/{session_id}")
+    async def revoke_session(session_id: str, user=Depends(current_user)):
+        """Kick one device. Owner may kick any account; others only their own."""
+        sid = str(session_id or "").strip()
+        row = await db[SESSIONS].find_one({"sessionId": sid})
+        if not row or str(row.get("revokedAt") or "").strip():
+            raise HTTPException(404, "Session not found")
+        if user.get("role") != "owner" and row.get("userId") != user.get("userId"):
+            raise HTTPException(403, "You can only end your own sessions")
+        await db[SESSIONS].update_one(
+            {"sessionId": sid},
+            {"$set": {"revokedAt": datetime.now(timezone.utc).isoformat()}},
+        )
+        return {"ok": True, "sessionId": sid, "userId": row.get("userId")}
+
+    @router.post("/sessions/revoke-all")
+    async def revoke_all_my_sessions(user=Depends(current_user)):
+        """Sign out every device for this login, including this one."""
+        cut = await cut_user_access(db, user["userId"])
+        return {"ok": True, **cut}
+
+    @router.post("/users/{user_id}/sessions/revoke-all")
+    async def revoke_all_user_sessions(user_id: str, user=Depends(owner_only)):
+        """Owner: kick every device for one login without deleting the account."""
+        target = await db.users.find_one({"userId": user_id})
+        if not target:
+            raise HTTPException(404, "User not found")
+        cut = await cut_user_access(db, user_id)
+        return {"ok": True, "userId": user_id, **cut}
+
     @router.post("/change-password")
     async def change_password(body: ChangePasswordIn, user=Depends(current_user)):
         """Any logged-in user can change their own password.
 
-        Stores the new plaintext on the user row so the owner User Accounts
-        Password column is overwritten with whatever they just chose. Wrong
-        current password is 400 (form error), not 401 — 401 would look like a
-        dead session and the browser would dump them at login.
+        Wrong current password is 400 (form error), not 401 — 401 would look
+        like a dead session and the browser would dump them at login. Changing
+        the password ends every other device immediately.
         """
         current = (body.currentPassword or "").strip()
         new_pw = (body.newPassword or "").strip()
@@ -574,7 +871,21 @@ def build_router(db):
             },
              "$unset": {"passwordPlain": ""}},
         )
-        return {"ok": True, "message": "Password updated"}
+        # Keep this device alive; kill every other JWT / session.
+        sid = str(user.get("sessionId") or "").strip()
+        tv = await bump_token_version(db, user["userId"])
+        await revoke_sessions_for_user(db, user["userId"], except_session=sid)
+        updated = await db.users.find_one({"userId": user["userId"]})
+        if sid and updated:
+            await db[SESSIONS].update_one(
+                {"sessionId": sid},
+                {"$set": {"tokenVersion": tv}},
+            )
+            # Current JWT still has the old tv — mint a replacement for this device.
+            token, _ = create_token(updated, session_id=sid, token_version=tv)
+            return {"ok": True, "message": "Password updated", "token": token}
+        await revoke_sessions_for_user(db, user["userId"])
+        return {"ok": True, "message": "Password updated — sign in again on every device"}
 
     @router.get("/users")
     async def list_users(user=Depends(owner_only)):
@@ -661,7 +972,9 @@ def build_router(db):
             },
              "$unset": {"passwordPlain": ""}},
         )
-        return {"ok": True, "userId": user_id, "password": pw}
+        # Old JWTs die immediately — owner handed them a new password.
+        cut = await cut_user_access(db, user_id)
+        return {"ok": True, "userId": user_id, "password": pw, **cut}
 
     @router.delete("/users/{user_id}")
     async def delete_user(user_id: str, user=Depends(owner_only)):
@@ -681,6 +994,8 @@ def build_router(db):
             if owners <= 1:
                 raise HTTPException(400, "Cannot delete the last owner")
         await _remember_deleted_user(db, target)
+        await cut_user_access(db, user_id)
+        await purge_user_sessions(db, user_id)
         await db.users.delete_one({"userId": user_id})
         return {
             "ok": True,
