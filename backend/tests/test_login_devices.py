@@ -306,5 +306,101 @@ async def test_legacy_token_upgrades_to_visible_session(client):
     inventory = await client.get("/api/auth/sessions/all")
     account = next(a for a in inventory.json()["accounts"] if a["userId"] == uid)
     assert account["signedIn"] is True
+    assert account["online"] is True
+    assert account["presence"] == "online"
     assert account["sessionCount"] >= 1
     assert account.get("lastLoginAt")
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_keeps_staff_phone_online(client):
+    """Staff mobiles ping heartbeat — owner Login Devices must flip Online."""
+    created = await client.post("/api/auth/users", json={
+        "name": "Beat Exec", "loginId": "beat.exec", "password": "desk#441",
+        "role": "executive",
+    })
+    assert created.status_code == 200, created.text
+    uid = created.json()["userId"]
+    login = await client.post("/api/auth/login", json={
+        "email": "beat.exec", "password": "desk#441",
+        "device": {"label": "Chrome on Android", "platform": "Linux armv8l",
+                  "userAgent": "Mozilla/5.0 Android Chrome/120"},
+    })
+    assert login.status_code == 200, login.text
+    token = login.json()["token"]
+    sid = login.json()["sessionId"]
+
+    beat = await client.post(
+        "/api/auth/sessions/heartbeat",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"label": "Chrome on Android", "platform": "Linux armv8l",
+              "userAgent": "Mozilla/5.0 Android Chrome/120"},
+    )
+    assert beat.status_code == 200, beat.text
+    assert beat.json()["presence"] == "online"
+    assert beat.json()["sessionId"] == sid
+
+    inventory = await client.get("/api/auth/sessions/all")
+    row = next(a for a in inventory.json()["accounts"] if a["userId"] == uid)
+    assert row["online"] is True
+    assert row["presence"] == "online"
+    assert row["sessions"][0]["label"] == "Chrome on Android"
+
+
+@pytest.mark.asyncio
+async def test_legacy_token_heartbeat_upgrades_and_shows_online(client):
+    """Old staff phones without jti still become Online via heartbeat."""
+    created = await client.post("/api/auth/users", json={
+        "name": "Beat Legacy", "loginId": "beat.legacy", "password": "desk#441",
+        "role": "executive",
+    })
+    assert created.status_code == 200, created.text
+    uid = created.json()["userId"]
+    row = await server.db.users.find_one({"userId": uid})
+    import jwt
+    from datetime import datetime, timezone, timedelta
+    legacy = jwt.encode({
+        "sub": uid,
+        "email": row.get("email") or "",
+        "role": row["role"],
+        "name": row.get("name") or "",
+        "exp": datetime.now(timezone.utc) + timedelta(days=1),
+        "type": "access",
+    }, authmod._secret(), algorithm="HS256")
+
+    beat = await client.post(
+        "/api/auth/sessions/heartbeat",
+        headers={"Authorization": f"Bearer {legacy}", "User-Agent": "Android Phone/1"},
+        json={"label": "Chrome on Android", "userAgent": "Android Phone/1"},
+    )
+    assert beat.status_code == 200, beat.text
+    assert beat.json().get("token")
+    assert beat.json()["presence"] == "online"
+
+    inventory = await client.get("/api/auth/sessions/all")
+    account = next(a for a in inventory.json()["accounts"] if a["userId"] == uid)
+    assert account["online"] is True
+    assert account["signedIn"] is True
+    assert any(s.get("label") == "Chrome on Android" for s in account["sessions"])
+
+
+@pytest.mark.asyncio
+async def test_crm_can_heartbeat(client):
+    created = await client.post("/api/auth/users", json={
+        "name": "CRM Desk", "loginId": "crm.beat", "password": "desk#441",
+        "role": "crm",
+    })
+    assert created.status_code == 200, created.text
+    login = await client.post("/api/auth/login", json={
+        "email": "crm.beat", "password": "desk#441",
+        "device": {"label": "CRM Phone", "userAgent": "CRMPhone/1"},
+    })
+    assert login.status_code == 200, login.text
+    token = login.json()["token"]
+    beat = await client.post(
+        "/api/auth/sessions/heartbeat",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"label": "CRM Phone", "userAgent": "CRMPhone/1"},
+    )
+    assert beat.status_code == 200, beat.text
+    assert beat.json()["presence"] == "online"

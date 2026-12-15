@@ -88,11 +88,40 @@ export function AuthProvider({ children }) {
     return () => { live = false; clearTimeout(watchdog); };
   }, []);
 
+  // Keep this phone Online on the owner's Login Devices page — every open
+  // dashboard (exec / CRM / accounts on mobile) pings while the tab is visible.
+  useEffect(() => {
+    if (!user) return undefined;
+    let stopped = false;
+    const beat = () => {
+      if (stopped || document.visibilityState === "hidden") return;
+      if (!readStoredToken() || jwtExpired(readStoredToken())) return;
+      post("/auth/sessions/heartbeat", readDeviceSession())
+        .then((res) => {
+          if (res?.token) writeStoredToken(res.token);
+        })
+        .catch(() => {});
+    };
+    beat();
+    const id = window.setInterval(beat, 20000);
+    const onVis = () => { if (document.visibilityState === "visible") beat(); };
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("focus", beat);
+    return () => {
+      stopped = true;
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("focus", beat);
+    };
+  }, [user?.userId]);
+
   const login = async (email, password) => {
     const data = await post("/auth/login", { email, password, device: readDeviceSession() });
     writeStoredToken(data.token);
     applyUser(data.user);
     setSessionError("");
+    // Immediate presence ping so the owner page flips Online without waiting.
+    post("/auth/sessions/heartbeat", readDeviceSession()).catch(() => {});
     return data.user;
   };
 
