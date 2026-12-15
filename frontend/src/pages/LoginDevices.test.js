@@ -27,6 +27,8 @@ test("Login Devices shows live and past devices with presence", async () => {
     signedInCount: 1,
     onlineCount: 1,
     multiDeviceCount: 0,
+    deletedCount: 1,
+    orphansPurged: 0,
     polledAt: "2026-12-15T10:00:00+00:00",
     accounts: [
       {
@@ -70,6 +72,24 @@ test("Login Devices shows live and past devices with presence", async () => {
         sessions: [],
         history: [],
       },
+      {
+        userId: "u-gone",
+        name: "Old Exec",
+        loginId: "old.exec",
+        role: "executive",
+        deleted: true,
+        deletedAt: "2026-12-01T08:00:00+00:00",
+        sessionCount: 0,
+        historyCount: 0,
+        signedIn: false,
+        online: false,
+        presence: "offline",
+        multiDevice: false,
+        lastLoginAt: "2026-12-01T08:00:00+00:00",
+        lastLoginLabel: "Account deleted",
+        sessions: [],
+        history: [],
+      },
     ],
   });
   const host = document.createElement("div");
@@ -87,6 +107,9 @@ test("Login Devices shows live and past devices with presence", async () => {
   expect(host.textContent).toMatch(/Signed out/);
   expect(host.textContent).toMatch(/CRM Desk/);
   expect(host.textContent).toMatch(/No sign-in recorded yet/);
+  expect(host.textContent).toMatch(/Old Exec/);
+  expect(host.textContent).toMatch(/Deleted/);
+  expect(host.textContent).toMatch(/Account deleted — not signed in/);
   expect(mockGet).toHaveBeenCalledWith("/auth/sessions/all");
   await act(async () => { root.unmount(); });
   host.remove();

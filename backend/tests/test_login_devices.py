@@ -404,3 +404,82 @@ async def test_crm_can_heartbeat(client):
     )
     assert beat.status_code == 200, beat.text
     assert beat.json()["presence"] == "online"
+
+
+@pytest.mark.asyncio
+async def test_deleted_account_cannot_stay_signed_in(client):
+    """Delete a Settings login — JWT dies, sessions gone, inventory Offline."""
+    created = await client.post("/api/auth/users", json={
+        "name": "Gone Exec", "loginId": "gone.exec", "password": "desk#441",
+        "role": "executive",
+    })
+    assert created.status_code == 200, created.text
+    uid = created.json()["userId"]
+    login = await client.post("/api/auth/login", json={
+        "email": "gone.exec", "password": "desk#441",
+        "device": {"label": "Doomed phone", "userAgent": "Doomed/1"},
+    })
+    assert login.status_code == 200, login.text
+    token = login.json()["token"]
+    sid = login.json()["sessionId"]
+
+    gone = await client.delete(f"/api/auth/users/{uid}")
+    assert gone.status_code == 200, gone.text
+    assert await server.db[authmod.SESSIONS].count_documents({"userId": uid}) == 0
+    assert await server.db[authmod.SESSIONS].count_documents({"sessionId": sid}) == 0
+
+    blocked = await client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert blocked.status_code == 401, blocked.text
+
+    relogin = await client.post("/api/auth/login", json={
+        "email": "gone.exec", "password": "desk#441"})
+    assert relogin.status_code == 401, relogin.text
+
+    inventory = await client.get("/api/auth/sessions/all")
+    assert inventory.status_code == 200, inventory.text
+    body = inventory.json()
+    # Tombstone appears Offline — never Online / Signed in.
+    deleted = [a for a in body["accounts"] if a.get("deleted") and (
+        a.get("loginId") == "gone.exec" or a.get("userId") == uid)]
+    assert deleted, body["accounts"]
+    assert all(a.get("signedIn") is False for a in deleted)
+    assert all(a.get("online") is False for a in deleted)
+    assert all(a.get("presence") == "offline" for a in deleted)
+    assert all(a.get("sessions") == [] for a in deleted)
+    assert body.get("deletedCount", 0) >= 1
+
+
+@pytest.mark.asyncio
+async def test_orphan_sessions_for_missing_users_are_purged(client):
+    """Leftover device rows from old deletes must not show as still logged in."""
+    await server.db[authmod.SESSIONS].insert_one({
+        "sessionId": "orphan-sess-1",
+        "userId": "user-deleted-long-ago",
+        "name": "Ghost Exec",
+        "loginId": "ghost.exec",
+        "email": "",
+        "role": "executive",
+        "label": "Ghost phone",
+        "platform": "",
+        "userAgent": "Ghost/1",
+        "ip": "9.9.9.9",
+        "createdAt": "2026-01-01T00:00:00+00:00",
+        "lastSeenAt": "2026-12-15T10:00:00+00:00",
+        "revokedAt": "",
+        "tokenVersion": 0,
+        "deviceFingerprint": "ghostfp",
+        "presenceOnly": False,
+    })
+    inventory = await client.get("/api/auth/sessions/all")
+    assert inventory.status_code == 200, inventory.text
+    body = inventory.json()
+    assert body.get("orphansPurged", 0) >= 1
+    assert await server.db[authmod.SESSIONS].count_documents({"sessionId": "orphan-sess-1"}) == 0
+    # No live "(removed login)" Online row for the ghost.
+    ghosts = [a for a in body["accounts"]
+              if a.get("userId") == "user-deleted-long-ago" or a.get("loginId") == "ghost.exec"]
+    assert not any(a.get("signedIn") or a.get("online") for a in ghosts)
+
+    again = await client.post("/api/auth/sessions/purge-orphans")
+    assert again.status_code == 200, again.text
+    assert again.json().get("ok") is True

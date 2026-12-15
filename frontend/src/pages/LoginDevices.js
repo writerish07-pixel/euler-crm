@@ -24,7 +24,10 @@ const roleLabel = (role) => {
   return role || "—";
 };
 
-const presenceBadge = (presence) => {
+const presenceBadge = (presence, deleted) => {
+  if (deleted) {
+    return <Badge tone="bg-rose-50 text-rose-800 ring-rose-600/20">Deleted</Badge>;
+  }
   if (presence === "online") {
     return <Badge tone="bg-emerald-50 text-emerald-800 ring-emerald-600/20">Online</Badge>;
   }
@@ -114,6 +117,8 @@ export default function LoginDevices() {
       multiDevice: a.multiDevice,
       sessionCount: a.sessionCount,
       accountPresence: a.presence,
+      deleted: !!a.deleted,
+      deletedAt: a.deletedAt || "",
       lastLoginAt: a.lastLoginAt,
       lastLoginLabel: a.lastLoginLabel,
       lastLoginIp: a.lastLoginIp,
@@ -122,7 +127,7 @@ export default function LoginDevices() {
       return [{
         ...base,
         rowKey: `user-${a.userId}`,
-        kind: "offline",
+        kind: a.deleted ? "deleted" : "offline",
         signedIn: false,
         presence: "offline",
         sessionId: "",
@@ -173,7 +178,7 @@ export default function LoginDevices() {
         )}
       />
 
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-5">
+      <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3 mb-5">
         <Card className="p-4">
           <div className="text-xs text-ink-faint uppercase tracking-wide">All logins</div>
           <div className="font-heading text-2xl font-extrabold text-ink mt-1">{data?.userCount ?? data?.accountCount ?? "—"}</div>
@@ -194,6 +199,10 @@ export default function LoginDevices() {
           <div className="text-xs text-ink-faint uppercase tracking-wide">Multi-device</div>
           <div className="font-heading text-2xl font-extrabold text-ink mt-1">{data?.multiDeviceCount ?? "—"}</div>
         </Card>
+        <Card className="p-4">
+          <div className="text-xs text-ink-faint uppercase tracking-wide">Deleted logins</div>
+          <div className="font-heading text-2xl font-extrabold text-ink mt-1">{data?.deletedCount ?? "—"}</div>
+        </Card>
       </div>
 
       <Card className="p-3 mb-4 flex items-start gap-2">
@@ -201,7 +210,8 @@ export default function LoginDevices() {
         <div className="text-xs text-ink-soft leading-relaxed">
           Online = this phone used the app in the last 5 minutes (staff mobiles ping every few seconds).
           Signed in = still logged in but idle. Past = signed out or kicked.
-          Open any staff dashboard once after deploy — it registers automatically, even on an old login.
+          Deleted = Settings login removed — leftover device rows are cleared automatically; they cannot stay Online.
+          {data?.orphansPurged ? ` · Cleared ${data.orphansPurged} leftover device(s)` : ""}
           {data?.polledAt ? ` · Updated ${when(data.polledAt)}` : ""}
         </div>
       </Card>
@@ -232,6 +242,9 @@ export default function LoginDevices() {
               const label = r.label || r.lastLoginLabel || "";
               const ip = r.ip || r.lastLoginIp || "";
               const ua = r.userAgent || "";
+              if (r.kind === "deleted" || r.deleted) {
+                return <div className="text-sm text-ink-soft">Account deleted — not signed in</div>;
+              }
               if (!label && !ip && r.kind === "offline") {
                 return <div className="text-sm text-ink-soft">No sign-in recorded yet</div>;
               }
@@ -254,7 +267,7 @@ export default function LoginDevices() {
             label: "Status",
             render: (r) => (
               <div className="space-y-1">
-                {presenceBadge(r.presence || r.accountPresence || "offline")}
+                {presenceBadge(r.presence || r.accountPresence || "offline", r.deleted)}
                 {r.multiDevice && r.kind === "live" ? (
                   <div><Badge tone="bg-amber-50 text-amber-800 ring-amber-600/20">{r.sessionCount} devices</Badge></div>
                 ) : null}
@@ -265,6 +278,13 @@ export default function LoginDevices() {
             key: "lastSeenAt",
             label: "When",
             render: (r) => {
+              if (r.kind === "deleted" || r.deleted) {
+                return (
+                  <div className="text-xs">
+                    <div>Deleted {when(r.deletedAt || r.lastLoginAt || r.lastSeenAt)}</div>
+                  </div>
+                );
+              }
               if (r.kind === "history") {
                 return (
                   <div className="text-xs">

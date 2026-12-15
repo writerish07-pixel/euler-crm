@@ -513,6 +513,36 @@ async def purge_user_sessions(db, user_id: str) -> int:
     return int(result.deleted_count or 0)
 
 
+async def purge_orphan_sessions(db) -> dict:
+    """Remove every device row whose login no longer exists.
+
+    Deleted Settings accounts (and staff terminate) already purge by userId.
+    This catches leftovers from older deletes, manual DB edits, or any path
+    that removed `users` without clearing `user_sessions` — so Login Devices
+    never shows a deleted person as still Online / Signed in.
+    """
+    live_ids = set()
+    async for u in db.users.find({}, {"userId": 1}):
+        uid = str(u.get("userId") or "").strip()
+        if uid:
+            live_ids.add(uid)
+    if not live_ids:
+        # Fail closed: do not wipe the whole collection if users failed to load.
+        count = await db.users.count_documents({})
+        if count == 0:
+            result = await db[SESSIONS].delete_many({})
+            return {"purged": int(result.deleted_count or 0), "reason": "no-users"}
+        return {"purged": 0, "reason": "no-user-ids"}
+    result = await db[SESSIONS].delete_many({
+        "$or": [
+            {"userId": {"$nin": list(live_ids)}},
+            {"userId": {"$in": ["", None]}},
+            {"userId": {"$exists": False}},
+        ],
+    })
+    return {"purged": int(result.deleted_count or 0)}
+
+
 class DeviceIn(BaseModel):
     label: str = ""
     platform: str = ""
@@ -1001,16 +1031,22 @@ def build_router(db):
         """Owner inventory — every Settings login, live devices, and past logins.
 
         Like Google's device list: who signed in, on which phone/browser, when,
-        from where — including sessions that already ended.
+        from where — including sessions that already ended. Deleted accounts are
+        listed Offline (never Online) after orphan device rows are swept.
         """
         now = datetime.now(timezone.utc)
+        orphan_clean = await purge_orphan_sessions(db)
         users = await db.users.find({}, {"_id": 0, "passwordHash": 0, "passwordPlain": 0}).to_list(500)
+        live_user_ids = {str(u.get("userId") or "").strip() for u in users if u.get("userId")}
         # Live + recent history (ended sessions stay for the audit trail).
         all_rows = await db[SESSIONS].find({}, {"_id": 0}).sort("lastSeenAt", -1).to_list(5000)
         live_by_user = {}
         hist_by_user = {}
         for row in all_rows:
-            uid = row.get("userId") or ""
+            uid = str(row.get("userId") or "").strip()
+            if uid and uid not in live_user_ids:
+                # Safety: anything left after purge must not appear as signed in.
+                continue
             pub = _session_public(row, now=now)
             if pub.get("live"):
                 live_by_user.setdefault(uid, []).append(pub)
@@ -1042,6 +1078,7 @@ def build_router(db):
                 "email": _display_email(u.get("email")),
                 "role": u.get("role") or "",
                 "passwordChangedAt": u.get("passwordChangedAt") or "",
+                "deleted": False,
                 "sessionCount": len(live),
                 "historyCount": len(history),
                 "signedIn": len(live) > 0,
@@ -1055,49 +1092,77 @@ def build_router(db):
                 "lastLoginIp": last_login_ip,
                 "lastLoginUserAgent": last_login_ua,
             })
-        for uid, live in live_by_user.items():
-            if not uid:
+        # Tombstoned Settings logins — always Offline, never signed in.
+        seen_tomb = set()
+        tombs = await db[DELETED_USERS].find({}, {"_id": 0}).sort("deletedAt", -1).to_list(500)
+        for t in tombs:
+            login_id = str(t.get("loginId") or "").strip()
+            email = str(t.get("email") or "").strip().lower()
+            uid = str(t.get("userId") or "").strip()
+            # Skip if the same login was recreated later.
+            if uid and uid in live_user_ids:
                 continue
-            history = hist_by_user.pop(uid, [])
-            head = live[0] if live else {}
-            online = any(s.get("presence") == "online" for s in live)
+            if login_id and any(
+                norm_login_id(u.get("loginId") or "") == norm_login_id(login_id) for u in users
+            ):
+                continue
+            if email and any(str(u.get("email") or "").strip().lower() == email for u in users):
+                continue
+            dedupe = (
+                uid
+                or (f"login:{norm_login_id(login_id)}" if login_id else "")
+                or (f"email:{email}" if email else "")
+            )
+            if not dedupe or dedupe in seen_tomb:
+                continue
+            seen_tomb.add(dedupe)
             accounts.append({
-                "userId": uid,
-                "name": head.get("name") or "(removed login)",
-                "loginId": head.get("loginId") or "",
-                "email": head.get("email") or "",
-                "role": head.get("role") or "",
+                "userId": uid or dedupe,
+                "name": t.get("name") or login_id or email or "(deleted login)",
+                "loginId": login_id,
+                "email": _display_email(email),
+                "role": t.get("role") or "",
                 "passwordChangedAt": "",
-                "sessionCount": len(live),
-                "historyCount": len(history),
-                "signedIn": True,
-                "online": online,
-                "presence": "online" if online else "signed_in",
-                "multiDevice": len(live) > 1,
-                "sessions": live,
-                "history": history,
-                "lastLoginAt": head.get("lastSeenAt") or head.get("createdAt") or "",
-                "lastLoginLabel": head.get("label") or "",
-                "lastLoginIp": head.get("ip") or "",
-                "lastLoginUserAgent": head.get("userAgent") or "",
+                "deleted": True,
+                "deletedAt": t.get("deletedAt") or "",
+                "sessionCount": 0,
+                "historyCount": 0,
+                "signedIn": False,
+                "online": False,
+                "presence": "offline",
+                "multiDevice": False,
+                "sessions": [],
+                "history": [],
+                "lastLoginAt": t.get("deletedAt") or "",
+                "lastLoginLabel": "Account deleted",
+                "lastLoginIp": "",
+                "lastLoginUserAgent": "",
             })
         accounts.sort(key=lambda a: (
-            0 if a.get("online") else (1 if a.get("signedIn") else 2),
+            0 if a.get("online") else (1 if a.get("signedIn") else (2 if not a.get("deleted") else 3)),
             -int(a.get("sessionCount") or 0),
             str(a.get("name") or "").lower(),
             str(a.get("loginId") or "").lower(),
         ))
         live_total = sum(int(a.get("sessionCount") or 0) for a in accounts)
+        deleted_count = len([a for a in accounts if a.get("deleted")])
         return {
             "accounts": accounts,
             "sessionCount": live_total,
             "accountCount": len(accounts),
             "userCount": len(users),
+            "deletedCount": deleted_count,
             "signedInCount": len([a for a in accounts if a.get("signedIn")]),
             "onlineCount": len([a for a in accounts if a.get("online")]),
             "multiDeviceCount": len([a for a in accounts if a.get("multiDevice")]),
+            "orphansPurged": int(orphan_clean.get("purged") or 0),
             "polledAt": now.isoformat(),
         }
+
+    @router.post("/sessions/purge-orphans")
+    async def purge_orphan_sessions_route(user=Depends(owner_only)):
+        """Owner: clear leftover device rows for deleted Settings logins."""
+        return {"ok": True, **(await purge_orphan_sessions(db))}
 
     @router.post("/sessions/heartbeat")
     async def session_heartbeat(request: Request, body: Optional[DeviceIn] = None,
@@ -1368,16 +1433,18 @@ def _tombstone_keys(row) -> list:
 
 async def _remember_deleted_user(db, row):
     now = datetime.now(timezone.utc).isoformat()
+    base = {
+        "email": str((row or {}).get("email") or "").strip().lower(),
+        "loginId": (row or {}).get("loginId") or "",
+        "userId": (row or {}).get("userId") or "",
+        "name": str((row or {}).get("name") or "").strip(),
+        "role": str((row or {}).get("role") or "").strip(),
+        "deletedAt": now,
+    }
     for key in _tombstone_keys(row):
         await db[DELETED_USERS].update_one(
             {"key": key},
-            {"$set": {
-                "key": key,
-                "email": str((row or {}).get("email") or "").strip().lower(),
-                "loginId": (row or {}).get("loginId") or "",
-                "userId": (row or {}).get("userId") or "",
-                "deletedAt": now,
-            }},
+            {"$set": {**base, "key": key}},
             upsert=True,
         )
 

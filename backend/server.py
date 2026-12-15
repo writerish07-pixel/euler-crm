@@ -23004,6 +23004,13 @@ async def startup():
     else:
         logging.info("CONFIG: Google Sheet sync enabled (credential source: %s)", cfg["googleCredentialSource"])
     await authmod.seed_users(db)
+    try:
+        orphan = await authmod.purge_orphan_sessions(db)
+        if orphan.get("purged"):
+            logging.info("Purged %s orphan login-device session(s) for deleted accounts",
+                         orphan.get("purged"))
+    except Exception:
+        logging.exception("orphan session purge failed")
     res = await seeder.run_seed(db)
     _boot_state["recomputeSeeded"] = bool(res.get("seeded"))
     # Indexes (M2/M3 performance) — idempotent
