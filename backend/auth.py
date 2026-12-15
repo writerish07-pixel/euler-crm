@@ -786,7 +786,12 @@ def build_router(db):
 
     @router.get("/sessions/all")
     async def list_all_sessions(user=Depends(owner_only)):
-        """Owner inventory of every live login across the dealership."""
+        """Owner inventory of every Settings login and their live devices.
+
+        Every User Accounts row appears — not only people signed in right now —
+        so the owner can see which dashboards exist and kick any phone on them.
+        """
+        users = await db.users.find({}, {"_id": 0, "passwordHash": 0, "passwordPlain": 0}).to_list(500)
         rows = await db[SESSIONS].find(
             {"revokedAt": {"$in": ["", None]}},
             {"_id": 0},
@@ -796,23 +801,51 @@ def build_router(db):
             uid = row.get("userId") or ""
             by_user.setdefault(uid, []).append(_session_public(row))
         accounts = []
-        for uid, sessions in by_user.items():
-            head = sessions[0] if sessions else {}
+        for u in users:
+            uid = u.get("userId") or ""
+            sessions = by_user.pop(uid, [])
             accounts.append({
                 "userId": uid,
-                "name": head.get("name") or "",
-                "loginId": head.get("loginId") or "",
-                "email": head.get("email") or "",
-                "role": head.get("role") or "",
+                "name": u.get("name") or "",
+                "loginId": u.get("loginId") or "",
+                "email": _display_email(u.get("email")),
+                "role": u.get("role") or "",
+                "passwordChangedAt": u.get("passwordChangedAt") or "",
                 "sessionCount": len(sessions),
+                "signedIn": len(sessions) > 0,
                 "multiDevice": len(sessions) > 1,
                 "sessions": sessions,
             })
-        accounts.sort(key=lambda a: (-int(a.get("sessionCount") or 0), str(a.get("name") or "").lower()))
+        # Orphan sessions (user row deleted mid-flight) still show so they can be kicked.
+        for uid, sessions in by_user.items():
+            if not uid:
+                continue
+            head = sessions[0] if sessions else {}
+            accounts.append({
+                "userId": uid,
+                "name": head.get("name") or "(removed login)",
+                "loginId": head.get("loginId") or "",
+                "email": head.get("email") or "",
+                "role": head.get("role") or "",
+                "passwordChangedAt": "",
+                "sessionCount": len(sessions),
+                "signedIn": True,
+                "multiDevice": len(sessions) > 1,
+                "sessions": sessions,
+            })
+        accounts.sort(key=lambda a: (
+            0 if a.get("signedIn") else 1,
+            -int(a.get("sessionCount") or 0),
+            str(a.get("name") or "").lower(),
+            str(a.get("loginId") or "").lower(),
+        ))
+        signed_in = [a for a in accounts if a.get("signedIn")]
         return {
             "accounts": accounts,
             "sessionCount": len(rows),
             "accountCount": len(accounts),
+            "userCount": len(users),
+            "signedInCount": len(signed_in),
             "multiDeviceCount": len([a for a in accounts if a.get("multiDevice")]),
         }
 
