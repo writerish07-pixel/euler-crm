@@ -2866,9 +2866,14 @@ function OemClaimStrip({ leadId, unitSno }) {
                 <span className="text-ink">{row.component}{row.unitSno ? ` · Unit ${row.unitSno}` : ""}</span>
                 <span className="font-mono text-ink-soft">{inr(row.eligibleClaim)}</span>
                 {m.label ? <Badge tone={m.tone}>{m.label}</Badge> : null}
-                {(row.oemMatch?.claimNumbers || []).slice(0, 2).map((n) => (
-                  <Link key={n} to={oemClaimsHref({ q: n })}
-                    className="font-mono text-[10px] text-cobalt hover:underline">{n}</Link>
+                {(row.oemMatch?.trail && row.oemMatch.trail.length
+                  ? row.oemMatch.trail
+                  : (row.oemMatch?.claimNumbers || []).map((n) => ({ claimNumber: n }))
+                ).map((step) => (
+                  <Link key={step.claimNumber} to={oemClaimsHref({ q: step.claimNumber })}
+                    className="font-mono text-[10px] text-cobalt hover:underline">
+                    {step.claimNumber}{step.oemStatus ? ` · ${step.oemStatus}` : ""}
+                  </Link>
                 ))}
               </div>
             );
