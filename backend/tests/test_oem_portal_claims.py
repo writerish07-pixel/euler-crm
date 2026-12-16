@@ -1163,8 +1163,9 @@ def test_match_states_across_the_ladder():
                                   "loyaltyBonus")["state"] == "accepted"
     assert oem_claims.match_state(idx(_hit("A", "Rejected", needsResubmission=True)), "LD1",
                                   "loyaltyBonus")["state"] == "rejected"
+    # A refile stamp alone is not enough. The successor has to be on this component.
     assert oem_claims.match_state(idx(_hit("A", "Rejected", resubmittedBy="B")), "LD1",
-                                  "loyaltyBonus")["state"] == "resubmitted"
+                                  "loyaltyBonus")["state"] == "rejected"
 
 
 def test_a_live_claim_outranks_an_older_rejection():
@@ -1210,6 +1211,10 @@ async def test_rejection_with_a_later_claim_counts_as_refiled(client, monkeypatc
     assert old["resubmittedBy"] == "AF-999-CLNEW"
     assert old["needsResubmission"] is False
     assert lone["needsResubmission"] is True, "an unreplaced rejection must be flagged"
+    summary = (await client.get("/api/oem-claims/summary")).json()
+    rejected_ids = [r["claimNumber"] for r in summary["rejected"]]
+    assert "AF-999-CLOLD" not in rejected_ids
+    assert "AF-999-CLLONE" in rejected_ids
 
 
 @pytest.mark.asyncio
@@ -1232,6 +1237,90 @@ async def test_a_cancelled_note_does_not_count_as_a_resubmission(client, monkeyp
     await client.post("/api/integrations/coulson/sync-claims")
     rej = await server.db[oem_claims.CLAIMS_COLLECTION].find_one({"debitNoteId": "rej"})
     assert rej["needsResubmission"] is True
+
+
+def test_rejected_file_keeps_every_claim_id_and_follows_the_live_one():
+    index = {"LD1": {"byComponent": {"referralBonus": [
+        _hit("AF-OLD", "Rejected", createdAt="2026-08-01", rejectedDate="2026-08-04",
+             rejectedBy="Ritesh Roy"),
+        _hit("AF-NEW", "Credit Note Generated", createdAt="2026-08-12"),
+    ]}, "unmapped": [], "claimNumbers": ["AF-OLD", "AF-NEW"], "filedTotal": 10000.0,
+        "acceptedTotal": 5000.0, "rejectedOpen": [], "hasAnyClaim": True}}
+    got = oem_claims.match_state(index, "LD1", "referralBonus")
+    assert got["state"] == "accepted"
+    assert got["currentClaimNumber"] == "AF-NEW"
+    assert [t["claimNumber"] for t in got["trail"]] == ["AF-OLD", "AF-NEW"]
+    assert got["trail"][0]["oemStatus"] == "Rejected"
+    assert got["trail"][0]["rejectedBy"] == "Ritesh Roy"
+    assert got["trail"][1]["current"] is True
+    out, _ = oem_claims.overlay_register_from_oem(
+        {"claimStatus": "Rejected", "claimReference": "AF-OLD"}, got)
+    assert out["claimReference"] == "AF-NEW"
+    assert out["claimStatus"] == "Approved"
+
+
+def test_manual_match_to_a_rejected_note_follows_the_later_claim():
+    old = _hit("AF-OLD", "Rejected", createdAt="2026-08-01", mappedComponent="referralBonus")
+    new = _hit("AF-NEW", "RM Approval Pending", createdAt="2026-08-12")
+    index = {
+        "byLead": {"LD1": {"byComponent": {"referralBonus": [old, new]}, "unmapped": [],
+                           "claimNumbers": ["AF-OLD", "AF-NEW"], "filedTotal": 10000.0,
+                           "acceptedTotal": 0.0, "rejectedOpen": [], "hasAnyClaim": True}},
+        "byChassis": {}, "byInvoice": {},
+        "byNumber": {"AF-OLD": old},
+        "byLine": {},
+    }
+    got = oem_claims.match_state(
+        index, "LD1", "referralBonus", manual_claim_number="AF-OLD")
+    assert got["state"] == "filed"
+    assert got["currentClaimNumber"] == "AF-NEW"
+    assert [t["claimNumber"] for t in got["trail"]] == ["AF-OLD", "AF-NEW"]
+    assert got["manual"] is True
+
+
+def test_a_partial_refile_stays_on_file_again_with_both_claim_ids():
+    index = {"LD1": {"byComponent": {"oemExtraSupport": [
+        _hit("AF-OLD", "Rejected", createdAt="2026-08-01", needsResubmission=True,
+             resubmittedBy="AF-NEW", rejectedBy="Ritesh Roy"),
+        _hit("AF-NEW", "RM Approval Pending", createdAt="2026-08-12"),
+    ]}, "unmapped": [], "claimNumbers": ["AF-OLD", "AF-NEW"], "filedTotal": 10000.0,
+        "acceptedTotal": 0.0, "rejectedOpen": [], "hasAnyClaim": True}}
+    got = oem_claims.match_state(index, "LD1", "oemExtraSupport")
+    assert got["state"] == "rejected"
+    assert got["currentClaimNumber"] == "AF-OLD"
+    assert [t["claimNumber"] for t in got["trail"]] == ["AF-OLD", "AF-NEW"]
+    assert got["trail"][1]["oemStatus"] == "RM Approval Pending"
+
+
+@pytest.mark.asyncio
+async def test_a_later_claim_on_another_head_does_not_refile_the_rejection(client, monkeypatch):
+    ch = "MD9HEAD26G904444"
+    await _delivered_lead(client, chassis=ch, invoice="AF-999-I26274444")
+    rows = [
+        list_row("rej", "AF-999-CLDSA", status="Rejected", created="1 Aug 2026 10:00:00"),
+        list_row("ins", "AF-999-CLINS", created="8 Aug 2026 10:00:00"),
+    ]
+    monkeypatch.setattr(coulson_client, "login", lambda u, p: "tok")
+    monkeypatch.setattr(coulson_client, "fetch_debit_notes",
+                        lambda t, status="", limit=100, max_rows=5000: (rows, 2))
+    monkeypatch.setattr(coulson_client, "fetch_claim_status_counts", lambda t, s="": {"a": 2})
+
+    def detail(token, note_id):
+        body = journey(note_id, f"AF-999-CL{note_id}", chassis=ch, invoice="AF-999-I26274444")
+        if note_id == "ins":
+            body["line_items"][0]["description"] = "Insurance Benefits Up to for invoice AF-999-I26274444"
+            body["line_items"][0]["claim_type"] = "Scheme Claim"
+        else:
+            body["line_items"][0]["description"] = "DSA Commission for invoice AF-999-I26274444"
+        return body
+
+    monkeypatch.setattr(coulson_client, "fetch_claim_journey", detail)
+    await server.db["system"].update_one(
+        {"_id": "coulson"}, {"$set": {"username": "tester", "password": "pw"}}, upsert=True)
+    await client.post("/api/integrations/coulson/sync-claims")
+    rej = await server.db[oem_claims.CLAIMS_COLLECTION].find_one({"debitNoteId": "rej"})
+    assert rej["needsResubmission"] is True
+    assert not rej.get("resubmittedBy")
 
 
 async def _register_row(lead_id, component_key, amount=5000.0, unit_sno=None,

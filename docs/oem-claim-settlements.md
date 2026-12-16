@@ -88,15 +88,22 @@ tagged `unknown_lead` (chassis never matched a lead), `unmapped_component`, or
 ## Rejections and resubmission
 
 Euler does not reopen a rejected debit note. A resubmission is a **new note for the same
-chassis**, so `annotate_resubmissions` looks for a later, non-cancelled claim on that
-chassis after each rejection:
+chassis and the same claim head**, so `annotate_resubmissions` looks for a later,
+non-cancelled claim of that component after each rejection:
 
-- found → `resubmittedBy` is set, and the register reads `resubmitted`
-- not found → `needsResubmission`, surfaced on both pages as money that quietly stopped
-  being chased
+- found, and every line of the rejected note has a same-component successor →
+  `resubmittedBy` is set and `needsResubmission` is false
+- any line still has no successor → `needsResubmission` stays true. A partial
+  refill may also stamp `resubmittedBy` with the successor that does exist
 
-A live claim always outranks an older rejection on the same component, so refiling makes
-the register read `filed` again rather than staying red.
+A later claim on another head does not close the rejection. The register file keeps every
+claim id on `oemMatch.trail`, oldest first, each with its status now. Current status
+follows the newest live claim of that component. `claimReference` is that current claim,
+not the oldest id. A manual match to a rejected note follows the later same-component
+claim. The rejected chase list shows a rejection while any line still needs a
+successor. A live claim outranks an older rejection on the same component only
+after that rejection is fully refiled, so a complete refile makes the register
+read `filed` again, with the old rejected id still on the trail.
 
 ## Backlinks
 

@@ -1633,42 +1633,117 @@ def map_claim_type_to_component(claim_type, description=""):
     return ""
 
 
+def _claim_created(row):
+    return str((row or {}).get("createdAt") or "")
+
+
+def _successor_invoice(line):
+    """Invoice key for refile matching. Lowercase, and only when chassis is the join."""
+    inv = str((line or {}).get("sourceInvoiceNumber") or "").strip().lower()
+    if inv:
+        return inv
+    desc = f"{(line or {}).get('description') or ''} {(line or {}).get('claimType') or ''}"
+    found = re.search(r"\bAF-\d+-I\d+\b", desc, re.I)
+    return (found.group(0) if found else "").lower()
+
+
+def _successor_for_line(row, line, by_vehicle):
+    """Later non-cancelled claim of the same component on this chassis or invoice.
+
+    A later Insurance claim on the same chassis is not a refill of a rejected
+    Extra Support or DSA note. Extra Support is already per chassis, so the
+    unit chassis is the unit key.
+    """
+    key = map_claim_type_to_component(line.get("claimType"), line.get("description"))
+    created = _claim_created(row)
+    note_id = row.get("debitNoteId")
+    chassis = line_chassis_list(line)
+    invoice = _successor_invoice(line)
+    buckets = []
+    if key:
+        for ch in chassis:
+            buckets.append(by_vehicle.get(("ch", ch, key)) or [])
+        if not chassis and invoice:
+            buckets.append(by_vehicle.get(("inv", invoice, key)) or [])
+    else:
+        # Wording did not map. A later claim on the same chassis still counts,
+        # so an unmatched rejection is not left open after staff filed again.
+        for ch in chassis:
+            buckets.append(by_vehicle.get(("ch", ch, "")) or [])
+        if not chassis and invoice:
+            buckets.append(by_vehicle.get(("inv", invoice, "")) or [])
+    seen = set()
+    candidates = []
+    for bucket in buckets:
+        for other in bucket:
+            oid = other.get("debitNoteId") or id(other)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            candidates.append(other)
+    candidates.sort(key=_claim_created)
+    for other in candidates:
+        if other.get("debitNoteId") == note_id:
+            continue
+        if _claim_created(other) <= created:
+            continue
+        if str(other.get("status") or "") == "Cancelled":
+            continue
+        return other.get("claimNumber") or ""
+    return ""
+
+
 async def annotate_resubmissions(db):
-    """A rejected claim is only a problem if nobody filed it again.
+    """A rejected claim is only a problem if nobody filed that component again.
 
     Euler does not reopen a rejected debit note — a resubmission is a NEW note for the
-    same chassis. So a rejection with a later claim on that chassis has been handled,
-    and one without is money that quietly stopped being chased. Only the second is an
-    alert.
+    same chassis and the same claim head. A later note on another head does not close
+    this rejection. One successor is not enough when the rejected note still has an
+    unrefiled line.
     """
-    by_chassis = {}
-    async for row in db[CLAIMS_COLLECTION].find({}):
+    held = [row async for row in db[CLAIMS_COLLECTION].find({})]
+    by_vehicle = {}
+    for row in held:
         for line in _line_item_list(row.get("lineItems")):
+            key = map_claim_type_to_component(line.get("claimType"), line.get("description"))
             for ch in line_chassis_list(line):
-                by_chassis.setdefault(ch, []).append(row)
-    for ch, rows in by_chassis.items():
-        rows.sort(key=lambda r: str(r.get("createdAt") or ""))
+                by_vehicle.setdefault(("ch", ch, key), []).append(row)
+                if not key:
+                    by_vehicle.setdefault(("ch", ch, ""), []).append(row)
+            inv = _successor_invoice(line)
+            if inv and not line_chassis_list(line):
+                by_vehicle.setdefault(("inv", inv, key), []).append(row)
+                if not key:
+                    by_vehicle.setdefault(("inv", inv, ""), []).append(row)
     flagged = 0
-    async for row in db[CLAIMS_COLLECTION].find({"status": "Rejected"}):
-        created = str(row.get("createdAt") or "")
-        successor = ""
-        for line in _line_item_list(row.get("lineItems")):
-            for ch in line_chassis_list(line):
-                for other in by_chassis.get(ch) or []:
-                    if other.get("debitNoteId") == row.get("debitNoteId"):
-                        continue
-                    if str(other.get("createdAt") or "") <= created:
-                        continue
-                    if str(other.get("status") or "") == "Cancelled":
-                        continue
-                    successor = other.get("claimNumber") or ""
-                    break
-                if successor:
-                    break
-            if successor:
-                break
-        patch = {"resubmittedBy": successor, "needsResubmission": not successor}
-        if not successor:
+    for row in held:
+        if str(row.get("status") or "") != "Rejected":
+            continue
+        successors = []
+        open_line = False
+        lines = _line_item_list(row.get("lineItems"))
+        if not lines:
+            open_line = True
+        for line in lines:
+            found = _successor_for_line(row, line, by_vehicle)
+            if found:
+                if found not in successors:
+                    successors.append(found)
+            else:
+                open_line = True
+        successor = successors[0] if successors and not open_line else ""
+        # Partial refill still needs a new claim for the line nobody replaced.
+        if open_line:
+            successor = successors[0] if successors else ""
+            needs = True
+        else:
+            needs = False
+        patch = {"resubmittedBy": successor if not needs else "", "needsResubmission": needs}
+        if needs and successor:
+            # Keep the refill id visible, and keep the note on the chase list
+            # until every line of this rejection has a same-component successor.
+            patch["resubmittedBy"] = successor
+        if needs:
             flagged += 1
         await db[CLAIMS_COLLECTION].update_one({"_id": row["_id"]}, {"$set": patch})
     return flagged
@@ -1703,9 +1778,13 @@ def _absorb_line(entry, row, line):
         "stageLabel": row.get("stageLabel") or "",
         "stageDays": _as_int(row.get("stageDays")),
         "createdAt": row.get("createdAt") or "",
+        "createdDate": row.get("createdDate") or "",
+        "rejectedDate": row.get("rejectedDate") or "",
+        "rejectedBy": row.get("rejectedBy") or line.get("rejectedBy") or "",
         "needsResubmission": bool(row.get("needsResubmission")),
         "resubmittedBy": row.get("resubmittedBy") or "",
         "description": line.get("description") or "",
+        "mappedComponent": map_claim_type_to_component(line.get("claimType"), line.get("description")),
         "hasDocument": _as_int(line.get("documentCount")) > 0,
         "documentCount": _as_int(line.get("documentCount")),
         "claimDocumentUrl": str(row.get("claimDocumentUrl") or ""),
@@ -1776,9 +1855,13 @@ async def register_match_index(db, *, relink=True):
                 "stageLabel": row.get("stageLabel") or "",
                 "stageDays": _as_int(row.get("stageDays")),
                 "createdAt": row.get("createdAt") or "",
+                "createdDate": row.get("createdDate") or "",
+                "rejectedDate": row.get("rejectedDate") or "",
+                "rejectedBy": row.get("rejectedBy") or "",
                 "needsResubmission": bool(row.get("needsResubmission")),
                 "resubmittedBy": row.get("resubmittedBy") or "",
                 "description": "",
+                "mappedComponent": "",
                 "hasDocument": bool(row.get("hasDocument")),
                 "documentCount": _as_int(row.get("documentCount")),
                 "lineItemCount": _as_int(row.get("lineItemCount")),
@@ -1810,9 +1893,14 @@ async def register_match_index(db, *, relink=True):
                     "stageLabel": row.get("stageLabel") or "",
                     "stageDays": _as_int(row.get("stageDays")),
                     "createdAt": row.get("createdAt") or "",
+                    "createdDate": row.get("createdDate") or "",
+                    "rejectedDate": row.get("rejectedDate") or "",
+                    "rejectedBy": row.get("rejectedBy") or line.get("rejectedBy") or "",
                     "needsResubmission": bool(row.get("needsResubmission")),
                     "resubmittedBy": row.get("resubmittedBy") or "",
                     "description": line.get("description") or "",
+                    "mappedComponent": map_claim_type_to_component(
+                        line.get("claimType"), line.get("description")),
                     "hasDocument": _as_int(line.get("documentCount")) > 0,
                     "documentCount": _as_int(line.get("documentCount")),
                     "claimDocumentUrl": str(row.get("claimDocumentUrl") or ""),
@@ -1843,31 +1931,92 @@ def _index_packs(index):
 # Support look claimed in Euler when the dealer never raised it.
 
 
+def _hit_order(hit):
+    return (str(hit.get("createdAt") or ""), str(hit.get("claimNumber") or ""))
+
+
+def _newest_hit(hits):
+    if not hits:
+        return {}
+    return sorted(hits, key=_hit_order)[-1]
+
+
+def claim_trail(hits, current_number=""):
+    """Every Euler claim id for one register file, oldest first, with status now."""
+    by_number = {}
+    for hit in hits or []:
+        num = str(hit.get("claimNumber") or "").strip()
+        if not num:
+            continue
+        prev = by_number.get(num)
+        if not prev or _hit_order(hit) >= _hit_order(prev):
+            by_number[num] = hit
+    ordered = sorted(by_number.values(), key=_hit_order)
+    current = str(current_number or "").strip()
+    trail = []
+    for hit in ordered:
+        num = hit.get("claimNumber") or ""
+        trail.append({
+            "claimNumber": num,
+            "oemStatus": hit.get("oemStatus") or "",
+            "stageLabel": hit.get("stageLabel") or "",
+            "stageDays": _as_int(hit.get("stageDays")),
+            "createdAt": str(hit.get("createdAt") or hit.get("createdDate") or "")[:10],
+            "rejectedDate": hit.get("rejectedDate") or "",
+            "rejectedBy": hit.get("rejectedBy") or "",
+            "amount": round2(hit.get("amount")),
+            "current": bool(current) and num == current,
+        })
+    return trail
+
+
 def _state_from_hits(hits):
     live = [h for h in hits if h.get("oemStatus") not in ("Rejected", "Cancelled")]
     rejected = [h for h in hits if h.get("oemStatus") == "Rejected"]
     cancelled = [h for h in hits if h.get("oemStatus") == "Cancelled"]
-    pick = live[0] if live else (rejected[0] if rejected else hits[0])
-    if live:
+    # A partial refill still needs a new claim. Keep the file on File again until
+    # every rejected line of this component has a same-component successor.
+    open_rejects = [h for h in rejected if h.get("needsResubmission")]
+    if open_rejects:
+        pick = _newest_hit(open_rejects)
+        state = "rejected"
+    elif live:
+        pick = _newest_hit(live)
         state = "accepted" if pick.get("oemStatus") in ACCEPTED_STATUSES else "filed"
     elif rejected:
-        state = "resubmitted" if rejected[0].get("resubmittedBy") else "rejected"
+        pick = _newest_hit(rejected)
+        # A later same-component note that is itself rejected stays on this file.
+        # Only a live successor moves the file off File again.
+        state = "rejected"
     elif cancelled:
+        pick = _newest_hit(cancelled)
         state = "cancelled"
     else:
+        pick = hits[0] if hits else {}
         state = "not_filed"
+    current = pick.get("claimNumber") or ""
+    trail = claim_trail(hits, current)
     detail = ""
     if state == "rejected":
+        older = [t["claimNumber"] for t in trail if t["claimNumber"] != current]
         detail = "Euler rejected this and no replacement claim has been filed."
-    elif state == "resubmitted":
-        detail = f"Rejected, refiled as {rejected[0]['resubmittedBy']}."
+        if older:
+            detail = (
+                f"Rejected. Earlier claims: {', '.join(older)}. "
+                "File a new claim in Coulson."
+            )
     elif state == "cancelled":
         detail = "OEM claim was cancelled. Relink the replacement debit note."
     elif state == "filed" and pick.get("stageLabel"):
         detail = f"{pick.get('stageDays') or 0}d at {pick['stageLabel']}."
+    elif state in ("filed", "accepted") and any(t.get("oemStatus") == "Rejected" for t in trail):
+        older = [t["claimNumber"] for t in trail if t.get("oemStatus") == "Rejected"]
+        detail = f"Refiled after {', '.join(older)}. Current claim {current}."
     return {
         "state": state,
-        "claimNumbers": [h.get("claimNumber") for h in hits if h.get("claimNumber")],
+        "claimNumbers": [t["claimNumber"] for t in trail],
+        "currentClaimNumber": current,
+        "trail": trail,
         "oemStatus": pick.get("oemStatus") or "",
         "filedAmount": round2(sum(_num(h.get("amount")) for h in hits)),
         "stageLabel": pick.get("stageLabel") or "",
@@ -1914,6 +2063,19 @@ def match_state(index, lead_id, component_key, chassis="", invoice="",
         if not hit:
             hit = packs.get("byNumber", {}).get(manual.upper())
         if hit:
+            mapped = str(hit.get("mappedComponent") or "")
+            if str(hit.get("oemStatus") or "") == "Rejected" and (not mapped or mapped == component_key):
+                followed = match_state(
+                    index, lead_id, component_key, chassis=chassis, invoice=invoice)
+                trail_ids = [str(t.get("claimNumber") or "").upper() for t in (followed.get("trail") or [])]
+                if followed.get("state") in ("filed", "accepted", "rejected", "cancelled") and manual.upper() in trail_ids:
+                    followed["manual"] = True
+                    followed["lineId"] = hit.get("lineId") or line_key
+                    followed["detail"] = ((followed.get("detail") + " ") if followed.get("detail") else "") + (
+                        "Manually matched. A later claim of this component is the current claim."
+                        if followed.get("currentClaimNumber") and followed.get("currentClaimNumber") != manual
+                        else "Manually matched to this OEM claim.")
+                    return followed
             got = _state_from_hits([hit])
             got["manual"] = True
             got["lineId"] = hit.get("lineId") or line_key
@@ -2039,9 +2201,10 @@ def overlay_register_from_oem(row, match):
     row["oemStageLabel"] = patch["oemStageLabel"]
     if state in ("filed", "accepted", "rejected", "resubmitted", "unmapped", "cancelled"):
         nums = [n for n in (match.get("claimNumbers") or []) if n]
-        if nums:
-            patch["claimReference"] = nums[0]
-            row["claimReference"] = nums[0]
+        current = str(match.get("currentClaimNumber") or "").strip() or (nums[-1] if nums else "")
+        if current:
+            patch["claimReference"] = current
+            row["claimReference"] = current
         new_status = register_status_from_oem(
             match.get("oemStatus") or "", row.get("claimStatus") or "Pending")
         if new_status != (row.get("claimStatus") or ""):
@@ -2058,9 +2221,10 @@ def overlay_register_from_oem(row, match):
     elif state == "not_filed":
         if match.get("manual"):
             nums = [n for n in (match.get("claimNumbers") or []) if n]
-            if nums:
-                patch["claimReference"] = nums[0]
-                row["claimReference"] = nums[0]
+            current = str(match.get("currentClaimNumber") or "").strip() or (nums[-1] if nums else "")
+            if current:
+                patch["claimReference"] = current
+                row["claimReference"] = current
             return row, patch
         # A previous vehicle-wide Extra Support match may have stamped another
         # component's claim number / Submitted. Drop that once we know Euler
@@ -2133,6 +2297,15 @@ async def apply_oem_filing_to_register(db, index=None, *, lead_ids=None, relink=
             "approvedDate": c.get("approvedDate") or "",
         }
         _, patch = overlay_register_from_oem(row, match)
+        manual = str(c.get("manualOemClaimNumber") or "").strip()
+        current = str(match.get("currentClaimNumber") or "").strip()
+        trail = match.get("trail") or []
+        manual_rejected = any(
+            str(t.get("claimNumber") or "").upper() == manual.upper()
+            and str(t.get("oemStatus") or "") == "Rejected"
+            for t in trail)
+        if manual and current and current.upper() != manual.upper() and manual_rejected:
+            patch["manualOemClaimNumber"] = current
         if chassis and c.get("chassisNumber") != chassis:
             patch["chassisNumber"] = chassis
         if invoice and c.get("invoiceNumber") != invoice:
@@ -2490,7 +2663,10 @@ async def claims_summary(db):
                 "claimedAmount": round2(row.get("claimedAmount")),
                 "leadIds": row.get("leadIds") or [],
             })
-        if status == "Rejected":
+        # Refiled rejections stay Rejected in Coulson. They leave this chase list
+        # only when every line has a same-component successor. A partial refill
+        # still needs a new claim, so it stays. The trail stays on the file.
+        if status == "Rejected" and bool(row.get("needsResubmission")):
             rejected.append({
                 "claimNumber": row.get("claimNumber"),
                 "claimedAmount": round2(row.get("claimedAmount")),
