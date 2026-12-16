@@ -1,7 +1,7 @@
 /**
  * @jest-environment node
  */
-import { buildClaimFiles, fileVisible, schemeFile } from "./claimsDeskList";
+import { buildClaimFiles, coulsonDeskCounts, fileVisible, pileCounts, schemeFile, workPart } from "./claimsDeskList";
 
 const unfiled = {
   claimId: "C1",
@@ -66,6 +66,7 @@ const paid = {
 test("unfiled and rejected files stay on Needs work with the claim trail", () => {
   expect(schemeFile(unfiled).bucket).toBe("work");
   expect(schemeFile(unfiled).status).toBe("File in Euler");
+  expect(buildClaimFiles([unfiled], [])[0].coulson).toBe("Not filed in Coulson");
   expect(schemeFile(unfiled).next).toBe("File in Coulson");
   const file = schemeFile(rejected);
   expect(file.bucket).toBe("work");
@@ -118,4 +119,32 @@ test("an unmatched Euler claim is one Needs work row and a covered claim is not 
   const files = buildClaimFiles([refiled], euler);
   expect(files.some((file) => file.claimNo === "DN9" && file.status === "Match lead")).toBe(true);
   expect(files.filter((file) => (file.trail || []).some((step) => step.claimNumber === "AF-NEW")).length).toBe(1);
+});
+
+test("file piles add up to All and a shared Coulson note is named on each file", () => {
+  const files = buildClaimFiles([
+    unfiled,
+    rejected,
+    refiled,
+    approved,
+    paid,
+    { ...refiled, claimId: "C-SHARE", customer: "Other", leadId: "LD9" },
+  ], []);
+  const piles = pileCounts(files);
+  expect(piles.work + piles.waiting + piles.collect + piles.paid).toBe(piles.all);
+  expect(piles.all).toBe(files.length);
+  const shared = files.filter((file) => file.claimNo === "AF-NEW");
+  expect(shared).toHaveLength(2);
+  expect(shared.every((file) => file.shared === 2)).toBe(true);
+  expect(files.find((file) => file.id === "C-REF").coulson).toBe("RM Approval Pending");
+  expect(workPart(files.find((file) => file.id === "C1"))).toBe("not_filed");
+});
+
+test("Coulson debit-note counts stay on the Coulson status words", () => {
+  const desks = coulsonDeskCounts([
+    { status: "Sales Department Approval Pending", count: 35 },
+    { status: "RM Approval Pending", count: 5 },
+  ]);
+  expect(desks.find((desk) => desk.status === "Sales Department Approval Pending").count).toBe(35);
+  expect(desks.find((desk) => desk.status === "Finance Department Approval Pending").count).toBe(0);
 });

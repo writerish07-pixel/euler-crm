@@ -72,7 +72,7 @@ jest.mock("../lib/api", () => ({
         total: 1,
         totals: { claimed: 8000, approved: 0, openClaimed: 8000 },
         mirror: { missingVehicle: 0, withVehicle: 1, missingDocument: 0 },
-        buckets: [],
+        buckets: [{ status: "Sales Department Approval Pending", count: 35 }],
         rejected: [],
         invoiceConflicts: [],
       });
@@ -121,10 +121,15 @@ test("one claims list shows Needs work, the refile trail, and the old screens li
   await act(async () => { await Promise.resolve(); await Promise.resolve(); });
   expect(el.textContent).toContain("Needs work");
   expect(el.textContent).toContain("Waiting on Euler");
-  expect(el.textContent).toContain("Money due");
+  expect(el.textContent).toContain("Collect money");
+  expect(el.textContent).toContain("These are our claim files. Coulson counts debit notes.");
+  expect(el.textContent).toContain("Coulson debit notes");
+  expect(el.textContent).toContain("Sales Department Approval Pending");
+  expect(el.textContent).toContain("claim files");
   expect(el.textContent).toContain("Ramesh");
-  expect(el.textContent).toContain("File in Euler");
+  expect(el.textContent).toContain("Not filed in Coulson");
   expect(el.textContent).toContain("File in Coulson");
+  expect(el.querySelector("[data-testid='claims-work-breakdown']").textContent).toContain("Not filed");
   expect(el.querySelector("[data-testid='claims-mobile-list']").textContent).toContain("File in Coulson");
   expect(el.textContent).toContain("Euler claim, no lead");
   expect(el.textContent).not.toContain("Jobs to do");
@@ -139,7 +144,8 @@ test("one claims list shows Needs work, the refile trail, and the old screens li
   expect(el.textContent).toContain("Rejected Extra");
   expect(el.textContent).toContain("AF-OLD");
   expect(el.textContent).toContain("AF-NEW");
-  expect(el.textContent).toContain("Waiting at RM");
+  expect(el.textContent).toContain("RM Approval Pending");
+  expect(el.textContent).toContain("Waiting 2 days");
 
   const row = el.querySelector("[data-testid='row-C3']");
   await act(async () => {

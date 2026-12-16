@@ -3,9 +3,31 @@ import { claimHasVehicle, eulerClaimJob, lineChassisList, rowLeadIds, rowLineIte
 export const CLAIM_FILTERS = [
   { id: "work", label: "Needs work" },
   { id: "waiting", label: "Waiting on Euler" },
-  { id: "collect", label: "Money due" },
+  { id: "collect", label: "Collect money" },
   { id: "paid", label: "Paid" },
   { id: "all", label: "All" },
+];
+
+export const CLAIM_BUCKETS = ["work", "waiting", "collect", "paid"];
+
+export const COULSON_DESKS = [
+  "RM Approval Pending",
+  "Dealer Development Department Approval Pending",
+  "Expansion Team Approval Pending",
+  "Sales Department Approval Pending",
+  "Finance Department Approval Pending",
+  "Credit Note Generation Pending",
+  "Sales Invoice Generation Pending",
+];
+
+export const WORK_PARTS = [
+  { id: "not_filed", label: "Not filed" },
+  { id: "rejected", label: "Rejected, file again" },
+  { id: "docs", label: "Missing document" },
+  { id: "overdue", label: "Waiting over 15 days" },
+  { id: "match", label: "Match or relink" },
+  { id: "asking", label: "Euler asking" },
+  { id: "other", label: "Other" },
 ];
 
 export function outstandingOf(row) {
@@ -41,6 +63,49 @@ function currentClaim(row) {
 function waitingLabel(desk, days) {
   const where = desk || "Euler";
   return days ? `Waiting at ${where}, ${days} days` : `Waiting at ${where}`;
+}
+
+function currentStep(trail, claimNo) {
+  const steps = Array.isArray(trail) ? trail : [];
+  return steps.find((step) => step.current)
+    || steps.find((step) => step.claimNumber === claimNo)
+    || steps[steps.length - 1]
+    || {};
+}
+
+export function coulsonWords(file) {
+  if (!file?.claimNo) return "Not filed in Coulson";
+  const step = currentStep(file.trail, file.claimNo);
+  return step.oemStatus || file.desk || "Filed in Coulson";
+}
+
+export function claimBucket(file) {
+  return CLAIM_BUCKETS.includes(file?.bucket) ? file.bucket : "work";
+}
+
+export function pileCounts(files) {
+  const counts = { work: 0, waiting: 0, collect: 0, paid: 0, all: 0 };
+  for (const file of Array.isArray(files) ? files : []) {
+    if (!file || file.bucket === "dropped") continue;
+    counts[claimBucket(file)] += 1;
+    counts.all += 1;
+  }
+  return counts;
+}
+
+export function workPart(file) {
+  if (file?.job === "not_filed") return "not_filed";
+  if (file?.job === "rejected") return "rejected";
+  if (file?.job === "docs") return "docs";
+  if (file?.job === "overdue") return "overdue";
+  if (file?.job === "match" || file?.job === "relink" || file?.job === "missing_chassis" || file?.next === "Match" || file?.next === "Relink") return "match";
+  if (file?.job === "asking" || file?.query) return "asking";
+  return "other";
+}
+
+export function coulsonDeskCounts(buckets) {
+  const byStatus = new Map((Array.isArray(buckets) ? buckets : []).map((row) => [row.status, Number(row.count || 0)]));
+  return COULSON_DESKS.map((status) => ({ status, count: byStatus.get(status) || 0 }));
 }
 
 export function schemeFile(row) {
@@ -289,6 +354,17 @@ export function buildClaimFiles(scheme, euler) {
       files.push(eulerFile(row));
     }
   }
+  const shared = {};
+  for (const file of files) {
+    const num = String(file.claimNo || "").toUpperCase();
+    if (num) shared[num] = (shared[num] || 0) + 1;
+  }
+  for (const file of files) {
+    file.bucket = claimBucket(file);
+    file.coulson = coulsonWords(file);
+    const num = String(file.claimNo || "").toUpperCase();
+    file.shared = num ? shared[num] || 0 : 0;
+  }
   return files;
 }
 
@@ -301,6 +377,7 @@ export function fileSearchBlob(file) {
     file.claimNo,
     file.component,
     file.status,
+    file.coulson,
     file.query,
     ...(file.trail || []).map((step) => `${step.claimNumber || ""} ${step.oemStatus || ""}`),
   ].join(" ").toLowerCase();
@@ -318,7 +395,7 @@ export function fileVisible(file, { filter = "work", q = "", period = null } = {
   if (!file || file.bucket === "dropped") return false;
   const needle = String(q || "").trim().toLowerCase();
   if (needle && !fileSearchBlob(file).includes(needle)) return false;
-  if (filter !== "all" && file.bucket !== filter) return false;
+  if (filter !== "all" && claimBucket(file) !== filter) return false;
   if ((filter === "all" || filter === "paid") && file.kind === "scheme") {
     return inBookingPeriod(file.bookingDate, period);
   }
