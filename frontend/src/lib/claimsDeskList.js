@@ -20,6 +20,34 @@ export const COULSON_DESKS = [
   "Sales Invoice Generation Pending",
 ];
 
+/** Words on the Coulson claim register. Expansion Team is stored, Dealer Development is shown. */
+export const COULSON_REGISTER = [
+  "RM Approval Pending",
+  "Dealer Development Department Approval Pending",
+  "Sales Department Approval Pending",
+  "Finance Department Approval Pending",
+  "Credit Note Generation Pending",
+  "Sales Invoice Generation Pending",
+  "Credit Note Generated",
+  "Sales Invoice Generated",
+  "Bill Posted in SAP",
+  "Settled",
+  "Rejected",
+  "Cancelled",
+];
+
+const GENERATED = ["Credit Note Generated", "Sales Invoice Generated", "Settled"];
+
+export function registerStatus(status) {
+  const text = String(status || "");
+  if (text === "Expansion Team Approval Pending") return "Dealer Development Department Approval Pending";
+  return text;
+}
+
+export function coulsonSettled(status) {
+  return GENERATED.includes(String(status || ""));
+}
+
 export const WORK_PARTS = [
   { id: "not_filed", label: "Not filed" },
   { id: "rejected", label: "Rejected, file again" },
@@ -76,7 +104,14 @@ function currentStep(trail, claimNo) {
 export function coulsonWords(file) {
   if (!file?.claimNo) return "Not filed in Coulson";
   const step = currentStep(file.trail, file.claimNo);
-  return step.oemStatus || file.desk || "Filed in Coulson";
+  return registerStatus(step.oemStatus || file.desk || "Filed in Coulson");
+}
+
+export function ageLine(days, since) {
+  const n = Number(days || 0);
+  if (!since && !n) return "";
+  const when = since ? ` since ${since}` : "";
+  return `${n} day${n === 1 ? "" : "s"}${when}`;
 }
 
 export function claimBucket(file) {
@@ -132,6 +167,9 @@ export function schemeFile(row) {
     trail,
     desk: match.stageLabel || match.oemStatus || "",
     days,
+    since: match.stageSinceDate || "",
+    rejectedDate: match.rejectedDate || (trail.find((step) => step.current) || {}).rejectedDate || "",
+    rejectedBy: match.rejectedBy || "",
     docs: match.hasDocument !== false,
     query: match.hasInQuery ? (match.queryRemark || "Euler is asking") : "",
     scheme: row,
@@ -157,6 +195,14 @@ export function schemeFile(row) {
     file.tone = "neutral";
     return file;
   }
+  if (!file.claimNo) {
+    file.bucket = "work";
+    file.job = "not_filed";
+    file.status = "Not in Coulson";
+    file.next = "File in Coulson";
+    file.tone = "danger";
+    return file;
+  }
   if (state === "rejected" || (row.claimStatus === "Rejected" && state !== "filed" && state !== "accepted")) {
     file.bucket = "work";
     file.job = "rejected";
@@ -171,6 +217,21 @@ export function schemeFile(row) {
     file.status = "File in Euler";
     file.next = "File in Coulson";
     file.tone = "danger";
+    return file;
+  }
+  const generated = registerStatus(match.oemStatus || currentStep(trail, currentClaim(row)).oemStatus || "");
+  if (coulsonSettled(generated)) {
+    if (due > 0.01) {
+      file.bucket = "collect";
+      file.status = generated;
+      file.next = "Record money";
+      file.tone = "success";
+      return file;
+    }
+    file.bucket = "paid";
+    file.status = "Paid";
+    file.next = "Open";
+    file.tone = "neutral";
     return file;
   }
   if (state === "cancelled" || row.claimStatus === "Cancelled" || match.oemStatus === "Cancelled") {
@@ -205,7 +266,8 @@ export function schemeFile(row) {
     file.tone = "warning";
     return file;
   }
-  if (state === "accepted" || row.claimStatus === "Approved" || row.claimStatus === "Partial") {
+  const coulsonStatus = registerStatus(match.oemStatus || currentStep(trail, currentClaim(row)).oemStatus || "");
+  if (state === "accepted" || coulsonSettled(coulsonStatus) || row.claimStatus === "Approved" || row.claimStatus === "Partial") {
     if (due > 0.01) {
       file.bucket = "collect";
       file.status = "Euler approved";
@@ -290,6 +352,9 @@ export function eulerFile(row) {
     trail,
     desk: row.stageLabel || row.status || "",
     days,
+    since: row.stageSinceDate || "",
+    rejectedDate: row.rejectedDate || "",
+    rejectedBy: row.rejectedBy || "",
     docs: row.hasDocument !== false,
     query: row.hasInQuery ? (row.queryRemark || "Euler is asking") : "",
     scheme: null,
@@ -330,6 +395,136 @@ export function eulerFile(row) {
   file.next = days > 15 ? "Chase Euler" : "Wait";
   file.tone = days > 15 ? "warning" : "info";
   return file;
+}
+
+export function appClaimFiles(scheme) {
+  return (Array.isArray(scheme) ? scheme : [])
+    .filter((row) => row.claimStatus !== "Dropped")
+    .map((row) => {
+      const file = schemeFile(row);
+      file.coulson = coulsonWords(file);
+      file.bucket = claimBucket(file);
+      return file;
+    });
+}
+
+export function liveCoulsonRows(rows) {
+  return (Array.isArray(rows) ? rows : []).filter((row) => row && !row.missingFromOem);
+}
+
+export function coulsonClaimNumbers(rows) {
+  return new Set(liveCoulsonRows(rows)
+    .map((row) => String(row.claimNumber || "").toUpperCase())
+    .filter(Boolean));
+}
+
+export function missingFromCoulson(file, coulsonNumbers, coulsonLoaded = false) {
+  if (!file || file.kind !== "scheme") return false;
+  const state = file.scheme?.oemMatch?.state || "";
+  if (!file.claimNo || state === "not_filed") return true;
+  if (!coulsonLoaded) return false;
+  const nums = [file.claimNo, ...(file.trail || []).map((step) => step.claimNumber)]
+    .map((num) => String(num || "").toUpperCase())
+    .filter(Boolean);
+  const held = coulsonNumbers instanceof Set ? coulsonNumbers : new Set(coulsonNumbers || []);
+  return !nums.some((num) => held.has(num));
+}
+
+export function missingFromApp(row) {
+  const state = row?.registerMatch?.state || "";
+  return state !== "in_register";
+}
+
+export function coulsonRegisterCounts(rows) {
+  const counts = Object.fromEntries(COULSON_REGISTER.map((status) => [status, 0]));
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const status = registerStatus(row?.status);
+    if (status in counts) counts[status] += 1;
+    else if (status) counts[status] = (counts[status] || 0) + 1;
+  }
+  return Object.entries(counts).map(([status, count]) => ({ status, count }));
+}
+
+export function chassisKey(value) {
+  return String(value || "").replace(/\s+/g, "").trim().toUpperCase();
+}
+
+export function eulerChassisList(row) {
+  const lines = rowLineItems(row);
+  const found = [
+    ...lines.flatMap(lineChassisList),
+    row?.chassis,
+    row?.chassisNumber,
+  ].map(chassisKey).filter(Boolean);
+  return [...new Set(found)];
+}
+
+export function groupCoulsonByChassis(rows) {
+  const groups = [];
+  const index = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const keys = eulerChassisList(row);
+    for (const chassis of (keys.length ? keys : ["No chassis"])) {
+      let group = index.get(chassis);
+      if (!group) {
+        group = { chassis, claims: [] };
+        index.set(chassis, group);
+        groups.push(group);
+      }
+      group.claims.push(row);
+    }
+  }
+  for (const group of groups) {
+    group.claims.sort((a, b) => String(a.createdAt || a.createdDate || "").localeCompare(String(b.createdAt || b.createdDate || "")));
+  }
+  groups.sort((a, b) => a.chassis.localeCompare(b.chassis));
+  return groups;
+}
+
+export function coulsonClaimTrail(row, rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const byNumber = new Map(list.map((item) => [item.claimNumber, item]));
+  const previous = new Map();
+  for (const item of list) {
+    if (item?.resubmittedBy) previous.set(item.resubmittedBy, item);
+  }
+  let start = row || {};
+  const seen = new Set();
+  while (previous.get(start.claimNumber) && !seen.has(start.claimNumber)) {
+    seen.add(start.claimNumber);
+    start = previous.get(start.claimNumber);
+  }
+  const chain = [];
+  let cursor = start;
+  seen.clear();
+  while (cursor && cursor.claimNumber && !seen.has(cursor.claimNumber)) {
+    seen.add(cursor.claimNumber);
+    chain.push(cursor);
+    cursor = cursor.resubmittedBy ? byNumber.get(cursor.resubmittedBy) : null;
+  }
+  if (!chain.length && row) chain.push(row);
+  return chain.map((item, index) => ({
+    claimNumber: item.claimNumber || "",
+    oemStatus: item.status || "",
+    stageLabel: item.stageLabel || "",
+    stageDays: Number(item.stageDays || 0),
+    stageSinceDate: item.stageSinceDate || "",
+    createdAt: item.createdDate || item.createdAt || "",
+    rejectedDate: item.rejectedDate || "",
+    rejectedBy: item.rejectedBy || "",
+    amount: Number(item.claimedAmount || 0),
+    current: index === chain.length - 1,
+  }));
+}
+
+export function chassisTrail(chassis, schemeFiles, eulerRows) {
+  const want = chassisKey(chassis);
+  return {
+    chassis: want,
+    app: (schemeFiles || []).filter((file) => chassisKey(file.chassis) === want),
+    coulson: (eulerRows || []).filter((row) => eulerChassisList(row).includes(want))
+      .sort((a, b) => String(a.createdAt || a.createdDate || "").localeCompare(String(b.createdAt || b.createdDate || ""))),
+  };
 }
 
 export function buildClaimFiles(scheme, euler) {

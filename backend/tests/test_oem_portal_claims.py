@@ -181,7 +181,7 @@ def test_stage_progress_names_the_desk_that_is_holding_it():
     assert prog["stageLabel"] == "RM Approval"
     assert prog["stageState"] == "IN_REVIEW"
     assert prog["stagesCompleted"] == 1
-    assert prog["stagesTotal"] == 7
+    assert prog["stagesTotal"] == len(oem_claims.CLAIM_STAGES)
 
 
 def test_stage_days_count_from_the_previous_stage_not_from_today():
@@ -246,14 +246,52 @@ def test_rejection_date_comes_from_the_rejected_rung():
     assert doc["stageTimeline"]["rm_approval"]["status"] == "REJECTED"
 
 
+def test_cancelled_claim_ages_from_the_cancellation_stamp():
+    """Coulson cancels on the creation rung. That stamp is the last status update."""
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=oem_claims.IST)
+    tl = {
+        "creation": {
+            "status": "CANCELLED",
+            "date": "2026-06-27 07:38:49",
+            "performed_by": "through Invoice Cancellation",
+            "remarks": "Auto-generated Claim Form cancelled because the linked invoice was cancelled.",
+        },
+        "rm_approval": {"status": "PENDING", "date": None, "performed_by": None, "remarks": None},
+    }
+    prog = oem_claims.stage_progress(tl, now=now)
+    assert prog["stageSince"].startswith("2026-06-27")
+    assert prog["stageDays"] == (now.date() - datetime(2026, 6, 27).date()).days
+    row = oem_claims.refresh_claim_clocks({
+        "status": "Cancelled",
+        "stageTimeline": tl,
+    }, now=now)
+    assert row["stageSinceDate"] == "2026-06-27"
+    assert row["stageDays"] == prog["stageDays"]
+
+
+def test_credit_note_generation_is_the_last_status_update():
+    """Live Coulson credit-note journeys stamp cn_generation, not sales_invoice_generation."""
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=oem_claims.IST)
+    tl = {
+        "creation": {"status": "COMPLETED", "date": "2026-12-03 11:59:02", "performed_by": "Auto Generated"},
+        "finance_department_approval": {"status": "COMPLETED", "date": "2026-12-04 08:22:35", "performed_by": "Aditya Kumar"},
+        "cn_generation": {"status": "COMPLETED", "date": "2026-12-07 06:00:38", "performed_by": "Himanshu Pandey"},
+    }
+    prog = oem_claims.stage_progress(tl, now=now)
+    assert "cn_generation" in oem_claims.compact_timeline(tl)
+    assert prog["stageSince"].startswith("2026-12-07")
+    assert prog["stageDays"] == 9
+
+
 def test_a_finished_ladder_reports_the_last_stage():
     tl = journey("n1", "AF-999-CL0001")["timeline"]
     for key, _ in oem_claims.CLAIM_STAGES:
         tl[key] = {"status": "COMPLETED", "date": "2026-09-02 08:04:38",
                    "performed_by": "Euler", "remarks": "", "line_item_actions": []}
     prog = oem_claims.stage_progress(tl)
-    assert prog["stagesCompleted"] == 7
-    assert prog["stageKey"] == "bill_posted_in_sap"
+    assert prog["stagesCompleted"] == len(oem_claims.CLAIM_STAGES)
+    assert prog["stageKey"] == "settled"
+    assert prog["stageSince"].startswith("2026-09-02")
 
 
 def test_terminal_claims_do_not_accrue_ageing():

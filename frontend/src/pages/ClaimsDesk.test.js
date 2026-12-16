@@ -30,15 +30,26 @@ jest.mock("../lib/api", () => ({
           claimStatus: "Pending",
         },
         {
-          claimId: "C2",
+          claimId: "C-CN",
           leadId: "LD2",
-          customer: "Sita",
-          component: "Consumer Offer",
+          customer: "Sakil",
+          component: "Consumer Scheme",
           componentKey: "consumerDiscount",
-          eligibleClaim: 2000,
-          receivedAmount: 2000,
-          oemMatch: { state: "accepted", claimNumbers: ["DN2"], currentClaimNumber: "DN2", trail: [{ claimNumber: "DN2", oemStatus: "Settled", current: true }] },
-          claimStatus: "Received",
+          eligibleClaim: 25000,
+          receivedAmount: 0,
+          chassisNumber: "CHS2",
+          invoiceNumber: "INV2",
+          claimStatus: "Submitted",
+          oemMatch: {
+            state: "filed",
+            oemStatus: "Credit Note Generated",
+            stageDays: 9,
+            stageSinceDate: "2026-12-07",
+            hasDocument: true,
+            currentClaimNumber: "AF-CN",
+            claimNumbers: ["AF-CN"],
+            trail: [{ claimNumber: "AF-CN", oemStatus: "Credit Note Generated", current: true, stageSinceDate: "2026-12-07", createdAt: "2026-12-03" }],
+          },
         },
         {
           claimId: "C3",
@@ -48,7 +59,7 @@ jest.mock("../lib/api", () => ({
           componentKey: "oemExtraSupport",
           eligibleClaim: 25000,
           receivedAmount: 0,
-          chassisNumber: "CHS3",
+          chassisNumber: "CHS1",
           invoiceNumber: "INV3",
           claimStatus: "Submitted",
           oemMatch: {
@@ -56,12 +67,13 @@ jest.mock("../lib/api", () => ({
             oemStatus: "RM Approval Pending",
             stageLabel: "RM Approval",
             stageDays: 2,
+            stageSinceDate: "2026-12-10",
             hasDocument: true,
             currentClaimNumber: "AF-NEW",
             claimNumbers: ["AF-OLD", "AF-NEW"],
             trail: [
-              { claimNumber: "AF-OLD", oemStatus: "Rejected", current: false, rejectedDate: "2026-10-13", rejectedBy: "Ritesh Roy" },
-              { claimNumber: "AF-NEW", oemStatus: "RM Approval Pending", current: true },
+              { claimNumber: "AF-OLD", oemStatus: "Rejected", current: false, rejectedDate: "2026-10-13", rejectedBy: "Ritesh Roy", createdAt: "2026-10-01" },
+              { claimNumber: "AF-NEW", oemStatus: "RM Approval Pending", current: true, createdAt: "2026-10-14", stageSinceDate: "2026-12-10" },
             ],
           },
         },
@@ -69,31 +81,68 @@ jest.mock("../lib/api", () => ({
     }
     if (url === "/oem-claims/summary") {
       return Promise.resolve({
-        total: 1,
+        total: 2,
         totals: { claimed: 8000, approved: 0, openClaimed: 8000 },
-        mirror: { missingVehicle: 0, withVehicle: 1, missingDocument: 0 },
-        buckets: [{ status: "Sales Department Approval Pending", count: 35 }],
+        mirror: { missingVehicle: 0, withVehicle: 2, missingDocument: 0 },
+        buckets: [],
         rejected: [],
         invoiceConflicts: [],
       });
     }
     if (url === "/oem-claims") {
-      return Promise.resolve([{
-        claimNumber: "DN9",
-        status: "Dealer Development Department Approval Pending",
-        claimedAmount: 8000,
-        approvedAmount: 0,
-        createdDate: "2026-11-27",
-        stageLabel: "Dealer Development Approval",
-        stageDays: 10,
-        lineItems: [
-          { lineId: "L1", description: "Additional Support", chassis: "MD9TRAIL01", leadIds: [] },
-        ],
-        leadIds: [],
-        linkedLineCount: 0,
-        registerMatch: { state: "unknown_lead" },
-        terminal: false,
-      }]);
+      return Promise.resolve([
+        {
+          claimNumber: "AF-OLD",
+          status: "Rejected",
+          claimedAmount: 5000,
+          createdDate: "2026-10-01",
+          rejectedDate: "2026-10-13",
+          rejectedBy: "Ritesh Roy",
+          resubmittedBy: "AF-NEW",
+          needsResubmission: false,
+          stageDays: 4,
+          stageSinceDate: "2026-10-13",
+          lineItems: [{ lineId: "L0", chassis: "CHS1", sourceInvoiceNumber: "INV3", leadIds: ["LD3"] }],
+          leadIds: ["LD3"],
+          registerMatch: { state: "in_register" },
+        },
+        {
+          claimNumber: "AF-CN",
+          status: "Credit Note Generated",
+          claimedAmount: 25000,
+          createdDate: "2026-12-03",
+          stageDays: 9,
+          stageSinceDate: "2026-12-07",
+          lineItems: [{ lineId: "LCN", chassis: "CHS2", sourceInvoiceNumber: "INV2", leadIds: ["LD2"] }],
+          leadIds: ["LD2"],
+          registerMatch: { state: "in_register" },
+        },
+        {
+          claimNumber: "AF-NEW",
+          status: "RM Approval Pending",
+          claimedAmount: 25000,
+          createdDate: "2026-10-14",
+          stageDays: 2,
+          stageSinceDate: "2026-12-10",
+          lineItems: [{ lineId: "LNEW", chassis: "CHS1", sourceInvoiceNumber: "INV3", leadIds: ["LD3"] }],
+          leadIds: ["LD3"],
+          registerMatch: { state: "in_register" },
+        },
+        {
+          claimNumber: "DN9",
+          status: "Dealer Development Department Approval Pending",
+          claimedAmount: 8000,
+          createdDate: "2026-11-27",
+          stageLabel: "Dealer Development Approval",
+          stageDays: 10,
+          stageSinceDate: "2026-12-02",
+          lineItems: [{ lineId: "L1", description: "Additional Support", chassis: "MD9TRAIL01", leadIds: [] }],
+          leadIds: [],
+          linkedLineCount: 0,
+          registerMatch: { state: "unknown_lead" },
+          terminal: false,
+        },
+      ]);
     }
     return Promise.resolve([]);
   },
@@ -107,7 +156,7 @@ beforeEach(() => {
   window.localStorage.removeItem(CLAIMS_DESK_KEY);
 });
 
-test("one claims list shows Needs work, the refile trail, and the old screens link", async () => {
+test("two claim tabs cross-check mismatches and keep the chassis trail", async () => {
   const el = document.createElement("div");
   document.body.appendChild(el);
   const root = createRoot(el);
@@ -119,33 +168,17 @@ test("one claims list shows Needs work, the refile trail, and the old screens li
     );
   });
   await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-  expect(el.textContent).toContain("Needs work");
-  expect(el.textContent).toContain("Waiting on Euler");
-  expect(el.textContent).toContain("Collect money");
-  expect(el.textContent).toContain("These are our claim files. Coulson counts debit notes.");
-  expect(el.textContent).toContain("Coulson debit notes");
-  expect(el.textContent).toContain("Sales Department Approval Pending");
-  expect(el.textContent).toContain("claim files");
+  expect(el.textContent).toContain("Our claims");
+  expect(el.textContent).toContain("Coulson claims");
+  expect(el.textContent).toContain("In this app, not in Coulson");
+  expect(el.textContent).toContain("In Coulson, not matched in this app");
   expect(el.textContent).toContain("Ramesh");
   expect(el.textContent).toContain("Not filed in Coulson");
-  expect(el.textContent).toContain("File in Coulson");
-  expect(el.querySelector("[data-testid='claims-work-breakdown']").textContent).toContain("Not filed");
-  expect(el.querySelector("[data-testid='claims-mobile-list']").textContent).toContain("File in Coulson");
-  expect(el.textContent).toContain("Euler claim, no lead");
-  expect(el.textContent).not.toContain("Jobs to do");
+  expect(el.textContent).toContain("Sakil");
+  expect(el.textContent).toContain("Credit Note Generated");
+  expect(el.textContent).toContain("Record money");
+  expect(el.querySelector("[data-testid='claims-missing-coulson']").textContent).toContain("1");
   expect(el.querySelector("[data-testid='claims-desk-switch']").textContent).toContain("Old claim screens");
-  expect(el.textContent).not.toContain("Sita");
-
-  const waiting = el.querySelector("[data-testid='claims-filter-waiting']");
-  await act(async () => {
-    waiting.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  });
-  await act(async () => { await Promise.resolve(); });
-  expect(el.textContent).toContain("Rejected Extra");
-  expect(el.textContent).toContain("AF-OLD");
-  expect(el.textContent).toContain("AF-NEW");
-  expect(el.textContent).toContain("RM Approval Pending");
-  expect(el.textContent).toContain("Waiting 2 days");
 
   const row = el.querySelector("[data-testid='row-C3']");
   await act(async () => {
@@ -153,20 +186,35 @@ test("one claims list shows Needs work, the refile trail, and the old screens li
   });
   await act(async () => { await Promise.resolve(); });
   const trail = el.querySelector("[data-testid='claim-trail']");
-  expect(trail).toBeTruthy();
   expect(trail.textContent).toContain("AF-OLD");
   expect(trail.textContent).toContain("Rejected");
   expect(trail.textContent).toContain("Ritesh Roy");
   expect(trail.textContent).toContain("AF-NEW");
-  expect(trail.textContent).toContain("Current claim");
+  expect(trail.textContent).toContain("Refiled");
 
-  const paid = el.querySelector("[data-testid='claims-filter-paid']");
+  const coulson = el.querySelector("[data-testid='claims-tab-coulson']");
   await act(async () => {
-    paid.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    coulson.dispatchEvent(new MouseEvent("click", { bubbles: true }));
   });
   await act(async () => { await Promise.resolve(); });
-  expect(el.textContent).toContain("Sita");
-  expect(el.textContent).toContain("Paid");
+  expect(el.textContent).toContain("Dealer Development Department Approval Pending");
+  expect(el.textContent).toContain("Rejected");
+  expect(el.textContent).toContain("days since last status");
+  expect(el.textContent).toContain("Rejected");
+  expect(el.textContent).toContain("Ritesh Roy");
+  expect(el.textContent).toContain("Refiled as AF-NEW");
+  expect(el.textContent).toContain("CHS1");
+
+  const chassis = el.querySelector("[data-testid='coulson-chassis-CHS1'] button");
+  await act(async () => {
+    chassis.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await act(async () => { await Promise.resolve(); });
+  const chassisTrail = el.querySelector("[data-testid='chassis-claim-trail']");
+  expect(chassisTrail.textContent).toContain("All claims on CHS1");
+  expect(chassisTrail.textContent).toContain("AF-OLD");
+  expect(chassisTrail.textContent).toContain("Rejected Extra");
+  expect(chassisTrail.textContent).toContain("AF-NEW");
   await act(async () => { root.unmount(); });
   el.remove();
 });
