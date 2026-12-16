@@ -32,15 +32,21 @@ CLAIMS_COLLECTION = "oem_portal_claims"
 # The dealership works in IST and every date in the CRM is an IST calendar date.
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# Their seven-stage approval ladder, in order, as the journey timeline names them.
+# The journey timeline names these rungs. Credit-note claims use cn_generation.
+# Sales-invoice claims use sales_invoice_generation, then SAP, then settled.
+# The dealer register labels dealer_development as Dealer Development, even when
+# the status-counts API still says Expansion Team.
 CLAIM_STAGES = (
     ("creation", "Creation"),
     ("rm_approval", "RM Approval"),
     ("dealer_development_department_approval", "Dealer Development Approval"),
     ("sales_department_approval", "Sales Department Approval"),
     ("finance_department_approval", "Finance Department Approval"),
+    ("cn_generation", "CN Generation"),
     ("sales_invoice_generation", "Sales Invoice Generation"),
+    ("sales_invoice_created", "Sales Invoice Generated"),
     ("bill_posted_in_sap", "Bill Posted in SAP"),
+    ("settled", "Settled"),
 )
 STAGE_LABELS = dict(CLAIM_STAGES)
 
@@ -50,6 +56,7 @@ TERMINAL_STATUSES = ("Settled", "Rejected", "Cancelled")
 # stage's completion, which is when the current desk actually received it.
 STAGE_SLA_DAYS = 15
 _REJECTED_STATES = ("REJECTED", "REJECT", "DENIED")
+_CANCELLED_STATES = ("CANCELLED", "CANCELED")
 # Euler has issued the settlement instrument; whether the money landed is a
 # question for the money desk, not something this mirror can answer.
 GENERATED_STATUSES = ("Credit Note Generated", "Sales Invoice Generated")
@@ -235,12 +242,17 @@ def stage_progress(timeline, *, now=None):
             if node.get("remarks"):
                 last_remarks = str(node.get("remarks") or "")
             continue
+        # A rejection or a cancellation is the last status update. Age from that
+        # stamp, not from the previous approval, so the desk can see how long
+        # the refusal or the cancellation has stood.
+        stopped = state in _REJECTED_STATES or state in _CANCELLED_STATES
+        since = when if stopped and when else last_done_at
         out.update({
             "stageKey": key,
             "stageLabel": label,
             "stageState": state,
-            "stageSince": iso_ist(last_done_at),
-            "stageDays": days_since(last_done_at, now=now),
+            "stageSince": iso_ist(since),
+            "stageDays": days_since(since, now=now),
         })
         break
     out["stagesCompleted"] = completed
@@ -250,6 +262,8 @@ def stage_progress(timeline, *, now=None):
         out["stageKey"] = CLAIM_STAGES[-1][0]
         out["stageLabel"] = STAGE_LABELS[CLAIM_STAGES[-1][0]]
         out["stageState"] = "COMPLETED"
+        out["stageSince"] = iso_ist(last_done_at)
+        out["stageDays"] = days_since(last_done_at, now=now)
     return out
 
 
@@ -309,10 +323,22 @@ def refresh_claim_clocks(row, *, now=None):
             row.update(rej)
     terminal = is_terminal(row.get("status"))
     row["terminal"] = terminal
+    # A finished credit-note ladder has no open rung. Do not label that claim Settled.
+    finished = {
+        "Credit Note Generated": "CN Generation",
+        "Sales Invoice Generated": "Sales Invoice Generated",
+        "Bill Posted in SAP": "Bill Posted in SAP",
+        "Settled": "Settled",
+    }
+    if row.get("stageState") == "COMPLETED" and row.get("status") in finished:
+        row["stageLabel"] = finished[row["status"]]
+    since = parse_stored_datetime(row.get("stageSince"))
+    # Age is days since the last status update, including a rejection or a
+    # credit note. Terminal claims still keep that date; they just stop the
+    # open-claim ageing total.
+    if since:
+        row["stageDays"] = days_since(since, now=now)
     if not terminal:
-        since = parse_stored_datetime(row.get("stageSince"))
-        if since:
-            row["stageDays"] = days_since(since, now=now)
         created = parse_stored_datetime(row.get("createdAt"))
         if not created and row.get("createdDate"):
             try:
@@ -1777,6 +1803,7 @@ def _absorb_line(entry, row, line):
         "amount": amount,
         "stageLabel": row.get("stageLabel") or "",
         "stageDays": _as_int(row.get("stageDays")),
+        "stageSinceDate": row.get("stageSinceDate") or str(row.get("stageSince") or "")[:10],
         "createdAt": row.get("createdAt") or "",
         "createdDate": row.get("createdDate") or "",
         "rejectedDate": row.get("rejectedDate") or "",
@@ -1961,6 +1988,7 @@ def claim_trail(hits, current_number=""):
             "oemStatus": hit.get("oemStatus") or "",
             "stageLabel": hit.get("stageLabel") or "",
             "stageDays": _as_int(hit.get("stageDays")),
+            "stageSinceDate": hit.get("stageSinceDate") or "",
             "createdAt": str(hit.get("createdAt") or hit.get("createdDate") or "")[:10],
             "rejectedDate": hit.get("rejectedDate") or "",
             "rejectedBy": hit.get("rejectedBy") or "",
@@ -2021,6 +2049,9 @@ def _state_from_hits(hits):
         "filedAmount": round2(sum(_num(h.get("amount")) for h in hits)),
         "stageLabel": pick.get("stageLabel") or "",
         "stageDays": _as_int(pick.get("stageDays")),
+        "stageSinceDate": pick.get("stageSinceDate") or "",
+        "rejectedDate": pick.get("rejectedDate") or "",
+        "rejectedBy": pick.get("rejectedBy") or "",
         "createdAt": str(pick.get("createdAt") or "")[:10],
         "hasDocument": bool(hits) and all(h.get("hasDocument") for h in hits),
         "documentCount": max((_as_int(h.get("documentCount")) for h in hits), default=0),

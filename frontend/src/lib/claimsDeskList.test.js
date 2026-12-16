@@ -1,7 +1,7 @@
 /**
  * @jest-environment node
  */
-import { buildClaimFiles, coulsonDeskCounts, fileVisible, pileCounts, schemeFile, workPart } from "./claimsDeskList";
+import { appClaimFiles, buildClaimFiles, chassisTrail, coulsonClaimNumbers, coulsonClaimTrail, coulsonDeskCounts, coulsonRegisterCounts, fileVisible, liveCoulsonRows, missingFromCoulson, pileCounts, schemeFile, workPart } from "./claimsDeskList";
 
 const unfiled = {
   claimId: "C1",
@@ -65,7 +65,7 @@ const paid = {
 
 test("unfiled and rejected files stay on Needs work with the claim trail", () => {
   expect(schemeFile(unfiled).bucket).toBe("work");
-  expect(schemeFile(unfiled).status).toBe("File in Euler");
+  expect(schemeFile(unfiled).status).toBe("Not in Coulson");
   expect(buildClaimFiles([unfiled], [])[0].coulson).toBe("Not filed in Coulson");
   expect(schemeFile(unfiled).next).toBe("File in Coulson");
   const file = schemeFile(rejected);
@@ -138,6 +138,73 @@ test("file piles add up to All and a shared Coulson note is named on each file",
   expect(shared.every((file) => file.shared === 2)).toBe(true);
   expect(files.find((file) => file.id === "C-REF").coulson).toBe("RM Approval Pending");
   expect(workPart(files.find((file) => file.id === "C1"))).toBe("not_filed");
+});
+
+test("a manual app claim with no Coulson number is not in Coulson", () => {
+  const file = schemeFile({
+    ...unfiled,
+    claimId: "M1",
+    manual: true,
+    claimStatus: "Submitted",
+    oemMatch: {},
+  });
+  expect(file.next).toBe("File in Coulson");
+  expect(file.status).toBe("Not in Coulson");
+  expect(missingFromCoulson({ ...file, kind: "scheme", scheme: { oemMatch: {} } })).toBe(true);
+  expect(file.coulson || "Not filed in Coulson").toBe("Not filed in Coulson");
+});
+
+test("Credit Note Generated with money still due is not Needs work", () => {
+  const row = {
+    ...approved,
+    claimId: "C-CN",
+    claimStatus: "Submitted",
+    oemMatch: {
+      state: "filed",
+      oemStatus: "Credit Note Generated",
+      stageDays: 22,
+      stageSinceDate: "2026-11-20",
+      hasDocument: true,
+      currentClaimNumber: "AF-CN",
+      claimNumbers: ["AF-CN"],
+      trail: [{ claimNumber: "AF-CN", oemStatus: "Credit Note Generated", current: true, stageSinceDate: "2026-11-20" }],
+    },
+  };
+  const file = schemeFile(row);
+  expect(file.bucket).toBe("collect");
+  expect(file.next).toBe("Record money");
+  expect(file.coulson || "Credit Note Generated").toBe("Credit Note Generated");
+});
+
+test("Expansion Team counts as Dealer Development, and chassis trail keeps every Coulson claim", () => {
+  const files = appClaimFiles([unfiled, approved]);
+  expect(files).toHaveLength(2);
+  expect(missingFromCoulson(files.find((file) => file.id === "C1"))).toBe(true);
+  const rows = [
+    { claimNumber: "AF-1", status: "Expansion Team Approval Pending", createdDate: "2026-11-01", lineItems: [{ chassis: "CHS1" }], registerMatch: { state: "unknown_lead" } },
+    { claimNumber: "AF-2", status: "Rejected", createdDate: "2026-10-01", rejectedDate: "2026-10-13", lineItems: [{ chassis: "CHS1" }], registerMatch: { state: "in_register" } },
+  ];
+  const counts = coulsonRegisterCounts(rows);
+  expect(counts.find((row) => row.status === "Dealer Development Department Approval Pending").count).toBe(1);
+  expect(counts.find((row) => row.status === "Sales Invoice Generation Pending").count).toBe(0);
+  expect(liveCoulsonRows([...rows, { claimNumber: "AF-GONE", missingFromOem: true }])).toHaveLength(2);
+  expect(missingFromCoulson({ ...files.find((file) => file.id === "C-DUE"), claimNo: "AF-DUE", trail: [{ claimNumber: "AF-DUE" }] }, coulsonClaimNumbers(rows), true)).toBe(true);
+  const trail = chassisTrail("CHS1", files, rows);
+  expect(trail.coulson.map((row) => row.claimNumber)).toEqual(["AF-2", "AF-1"]);
+  expect(trail.app.some((file) => file.chassis === "CHS1")).toBe(true);
+});
+
+test("a rejected Coulson claim trails forward through each refile", () => {
+  const rows = [
+    { claimNumber: "AF-OLD", status: "Rejected", resubmittedBy: "AF-MID", rejectedDate: "2026-08-19", rejectedBy: "Siddhartha Sharma (RM)", createdDate: "2026-07-29" },
+    { claimNumber: "AF-MID", status: "Rejected", resubmittedBy: "AF-NEW", rejectedDate: "2026-10-23", createdDate: "2026-09-01" },
+    { claimNumber: "AF-NEW", status: "Sales Department Approval Pending", createdDate: "2026-10-24", stageSinceDate: "2026-12-10", stageDays: 6 },
+    { claimNumber: "AF-OTHER", status: "Settled", createdDate: "2026-08-01" },
+  ];
+  const trail = coulsonClaimTrail(rows[0], rows);
+  expect(trail.map((step) => step.claimNumber)).toEqual(["AF-OLD", "AF-MID", "AF-NEW"]);
+  expect(trail.map((step) => step.current)).toEqual([false, false, true]);
+  expect(trail[0].rejectedDate).toBe("2026-08-19");
 });
 
 test("Coulson debit-note counts stay on the Coulson status words", () => {
