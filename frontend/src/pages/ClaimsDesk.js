@@ -9,7 +9,8 @@ import {
   looksCombinedSupport, oemLineText, registerMatchOf, rowLineItems, schemeClaimJob,
 } from "../lib/claimMatch";
 import {
-  CLAIM_FILTERS, buildClaimFiles, fileVisible,
+  CLAIM_FILTERS, WORK_PARTS, buildClaimFiles, claimBucket, coulsonDeskCounts,
+  fileVisible, pileCounts, workPart,
 } from "../lib/claimsDeskList";
 import { PageHeader, Table, Badge, Button, Card, Input, StatCard } from "../components/ui";
 import { useLeadDrawer, LeadLink } from "../components/LeadLink";
@@ -110,11 +111,15 @@ export default function ClaimsDesk() {
     period: periodOn ? { month: period.month, year: period.year } : null,
   }));
   const searched = files.filter((file) => fileVisible(file, { filter: "all", q }));
+  const piles = pileCounts(searched);
   const live = files.filter((file) => file.bucket !== "dropped");
   const stillDue = live.reduce((sum, file) => sum + (file.kind === "scheme" ? file.due : 0), 0);
-  const notFiled = live.filter((file) => file.job === "not_filed");
-  const rejected = live.filter((file) => file.job === "rejected");
-  const asking = live.filter((file) => file.job === "asking" || file.query);
+  const workFiles = searched.filter((file) => claimBucket(file) === "work");
+  const workBits = WORK_PARTS.map((part) => ({
+    ...part,
+    count: workFiles.filter((file) => workPart(file) === part.id).length,
+  })).filter((part) => part.count);
+  const coulsonDesks = coulsonDeskCounts(summary?.buckets);
   const selected = files.find((file) => file.id === selectedId) || null;
   const outstandingRows = scheme.filter((row) => Math.max(0, Number(row.eligibleClaim || 0) - Number(row.receivedAmount || 0)) > 0.01);
   const mirror = summary?.mirror || {};
@@ -167,7 +172,7 @@ export default function ClaimsDesk() {
     <div data-testid="claims-desk">
       <PageHeader
         title="Claims"
-        subtitle={loading ? "Loading…" : "One list. File in Coulson, then Sync from Euler. Status follows that sync."}
+        subtitle={loading ? "Loading…" : "These are our claim files. Coulson counts debit notes. One Coulson note can cover several files."}
         actions={(
           <div className="flex flex-wrap items-center gap-2">
             <Input
@@ -205,20 +210,33 @@ export default function ClaimsDesk() {
       ) : null}
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-2" data-testid="claim-totals">
-        <StatCard label="Still to collect" value={inr(stillDue)} tone="text-red-600" />
-        <StatCard label={`Not filed · ${notFiled.length}`} value={inr(notFiled.reduce((s, f) => s + f.eligible, 0))} tone="text-amber-700" />
-        <StatCard label={`Rejected, not refiled · ${rejected.length}`} value={inr(rejected.reduce((s, f) => s + f.eligible, 0))} tone="text-rose-700" />
-        <StatCard label="Euler asking" value={String(asking.length)} tone={asking.length ? "text-orange-700" : "text-ink"} />
+        <StatCard label="Needs work" value={`${piles.work} files`} tone="text-amber-700" />
+        <StatCard label="Waiting on Euler" value={`${piles.waiting} files`} tone="text-ink" />
+        <StatCard label="Collect money" value={`${piles.collect} files`} tone="text-emerald-700" />
+        <StatCard label="Paid" value={`${piles.paid} files`} tone="text-ink" />
       </div>
-      <p className="mb-4 text-xs text-ink-faint">
-        Scheme eligible {inr(scheme.filter((r) => !String(r.componentKey || "").startsWith("executiveIncentive")).reduce((s, r) => s + Number(r.eligibleClaim || 0), 0))}
-        {" · "}incentive {inr(scheme.filter((r) => String(r.componentKey || "").startsWith("executiveIncentive")).reduce((s, r) => s + Number(r.eligibleClaim || 0), 0))}
-        {mirror.syncedAt ? ` · Euler synced ${fmtDate(String(mirror.syncedAt).slice(0, 10))}` : ""}
+      <p className="mb-3 text-sm text-ink-soft" data-testid="claims-pile-sum">
+        {piles.work} + {piles.waiting} + {piles.collect} + {piles.paid} = {piles.all} claim files.
+        Still to collect on our files {inr(stillDue)}.
+        {mirror.syncedAt ? ` Euler synced ${fmtDate(String(mirror.syncedAt).slice(0, 10))}.` : ""}
       </p>
 
-      <div className="flex flex-wrap gap-2 mb-4" data-testid="claims-filters">
+      <Card className="mb-4 p-3" data-testid="coulson-debit-notes">
+        <div className="text-xs font-semibold uppercase tracking-wide text-ink-faint">Coulson debit notes</div>
+        <p className="mt-1 text-xs text-ink-soft">These counts are Coulson notes. They are not the claim-file counts above.</p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          {coulsonDesks.map((desk) => (
+            <div key={desk.status} className="rounded-lg bg-zinc-50 px-2.5 py-1.5 text-xs text-ink">
+              <span className="font-semibold">{desk.count}</span>
+              {" "}{desk.status}
+            </div>
+          ))}
+        </div>
+      </Card>
+
+      <div className="flex flex-wrap gap-2 mb-3" data-testid="claims-filters">
         {CLAIM_FILTERS.map((item) => {
-          const count = searched.filter((file) => item.id === "all" || file.bucket === item.id).length;
+          const count = item.id === "all" ? piles.all : piles[item.id];
           const active = filter === item.id;
           return (
             <button
@@ -233,6 +251,12 @@ export default function ClaimsDesk() {
           );
         })}
       </div>
+
+      {filter === "work" && workBits.length ? (
+        <p className="mb-4 text-sm text-ink-soft" data-testid="claims-work-breakdown">
+          Needs work is {workBits.map((part) => `${part.label} ${part.count}`).join(" · ")}.
+        </p>
+      ) : null}
 
       {periodOn ? <PeriodBar month={period.month} year={period.year} onChange={period.onChange} /> : null}
 
@@ -267,11 +291,17 @@ export default function ClaimsDesk() {
               {file.chassis || "Chassis missing"} · {file.invoice || file.claimNo || "No invoice"}
             </div>
             <div className="mt-1 text-sm">{file.component}</div>
-            <div className="mt-2 text-sm">{file.status}</div>
+            <div className="mt-2 text-sm">{file.coulson}</div>
+            {file.days && (file.bucket === "waiting" || file.job === "overdue") ? (
+              <div className="text-xs text-ink-faint">Waiting {file.days} days</div>
+            ) : null}
             {file.trail.length > 1 ? (
               <div className="text-[11px] text-ink-faint">{file.trail.map((step) => step.claimNumber).join(" → ")}</div>
             ) : file.claimNo ? (
               <div className="text-[11px] text-ink-faint font-mono">{file.claimNo}</div>
+            ) : null}
+            {file.shared > 1 ? (
+              <div className="text-[11px] text-ink-faint">Same Coulson note on {file.shared} files</div>
             ) : null}
             <div className="mt-3">
               <Button
@@ -307,13 +337,19 @@ export default function ClaimsDesk() {
           ) },
           { key: "what", label: "What", render: (file) => file.component },
           { key: "due", label: "Still due", align: "right", mono: true, render: (file) => inr(file.due) },
-          { key: "status", label: "Status", render: (file) => (
+          { key: "status", label: "Coulson status", render: (file) => (
             <div>
-              <div>{file.status}</div>
+              <div>{file.coulson}</div>
+              {file.days && (file.bucket === "waiting" || file.job === "overdue") ? (
+                <div className="text-[11px] text-ink-faint">Waiting {file.days} days</div>
+              ) : null}
               {file.trail.length > 1 ? (
                 <div className="text-[11px] text-ink-faint">{file.trail.map((step) => step.claimNumber).join(" → ")}</div>
               ) : file.claimNo ? (
                 <div className="text-[11px] text-ink-faint font-mono">{file.claimNo}</div>
+              ) : null}
+              {file.shared > 1 ? (
+                <div className="text-[11px] text-ink-faint">Same Coulson note on {file.shared} files</div>
               ) : null}
             </div>
           ) },
