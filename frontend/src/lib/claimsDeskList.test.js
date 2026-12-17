@@ -1,7 +1,7 @@
 /**
  * @jest-environment node
  */
-import { appClaimFiles, buildClaimFiles, chassisTrail, coulsonClaimNumbers, coulsonClaimTrail, coulsonDeskCounts, coulsonRegisterCounts, fileVisible, liveCoulsonRows, missingFromCoulson, pileCounts, schemeFile, workPart } from "./claimsDeskList";
+import { appClaimFiles, buildClaimFiles, chassisTrail, claimAmountMismatch, claimIsComplete, coulsonClaimNumbers, coulsonClaimTrail, coulsonDeskCounts, coulsonRegisterCounts, fileVisible, liveCoulsonRows, missingFromCoulson, pileCounts, schemeFile, workPart } from "./claimsDeskList";
 
 const unfiled = {
   claimId: "C1",
@@ -257,6 +257,21 @@ test("a rejected Coulson claim trails forward through each refile", () => {
   expect(trail.map((step) => step.claimNumber)).toEqual(["AF-OLD", "AF-MID", "AF-NEW"]);
   expect(trail.map((step) => step.current)).toEqual([false, false, true]);
   expect(trail[0].rejectedDate).toBe("2026-08-19");
+});
+
+test("complete claims are the paid files, and a Coulson amount gap is a mismatch", () => {
+  const pending = schemeFile(unfiled);
+  expect(claimIsComplete(pending)).toBe(false);
+  const paid = schemeFile({
+    ...approved,
+    claimId: "C-DONE",
+    claimStatus: "Received",
+    receivedAmount: 5000,
+    eligibleClaim: 5000,
+  });
+  expect(claimIsComplete(paid)).toBe(true);
+  expect(claimAmountMismatch({ scheme: { eligibleClaim: 5000, coulsonAmount: 4200, amountMismatch: true } })).toBe(true);
+  expect(claimAmountMismatch({ scheme: { eligibleClaim: 5000, coulsonAmount: 5000 } })).toBe(false);
 });
 
 test("Coulson debit-note counts stay on the Coulson status words", () => {

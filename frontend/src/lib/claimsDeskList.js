@@ -127,6 +127,21 @@ export function claimBucket(file) {
   return CLAIM_BUCKETS.includes(file?.bucket) ? file.bucket : "work";
 }
 
+export function claimIsComplete(file) {
+  if (!file || file.bucket === "dropped") return false;
+  if (file.bucket === "paid") return true;
+  const status = String(file.scheme?.claimStatus || file.status || "");
+  return status === "Received";
+}
+
+export function claimAmountMismatch(file) {
+  const row = file?.scheme || file || {};
+  if (row.amountMismatch) return true;
+  const coulson = Number(row.coulsonAmount || 0);
+  const eligible = Number(row.eligibleClaim || file?.eligible || 0);
+  return coulson > 0 && Math.abs(eligible - coulson) > 1;
+}
+
 export function pileCounts(files) {
   const counts = { work: 0, waiting: 0, collect: 0, paid: 0, all: 0 };
   for (const file of Array.isArray(files) ? files : []) {
@@ -170,6 +185,8 @@ export function schemeFile(row) {
     component: `${row.component || ""}${row.unitSno ? ` · Unit ${row.unitSno}` : ""}`,
     due,
     eligible: Number(row.eligibleClaim || 0),
+    coulsonAmount: Number(row.coulsonAmount || 0),
+    amountMismatch: Boolean(row.amountMismatch),
     received: Number(row.receivedAmount || 0),
     bookingDate: row.bookingDate || "",
     claimNo: currentClaim(row),

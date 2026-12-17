@@ -1570,6 +1570,7 @@ async def sync_claims(db, *, detail_budget=250, token=None):
     needs_resubmission = await annotate_resubmissions(db)
     register_docs = await apply_oem_filing_to_register(db)
     register_docs.extend(await book_coulson_receipts(db))
+    register_docs.extend(await write_coulson_amounts(db))
 
     mirrored = await coll.count_documents({"missingFromOem": {"$ne": True}})
     incomplete = bool(expected is not None and mirrored < expected)
@@ -2347,11 +2348,100 @@ async def apply_oem_filing_to_register(db, index=None, *, lead_ids=None, relink=
             patch["chassisNumber"] = chassis
         if invoice and c.get("invoiceNumber") != invoice:
             patch["invoiceNumber"] = invoice
+        eligible = round2(c.get("eligibleClaim") if c.get("eligibleClaim") is not None else c.get("claimAmount"))
+        coulson_amount = coulson_claim_amount(match)
+        patch["coulsonAmount"] = coulson_amount
+        patch["amountMismatch"] = coulson_amount_mismatch(eligible, coulson_amount)
         persist = {k: v for k, v in patch.items() if c.get(k) != v}
         if not persist:
             continue
         await db.claims.update_one({"_id": c["_id"]}, {"$set": persist})
         c.update(persist)
+        c.pop("_id", None)
+        patched.append(c)
+    return patched
+
+
+def coulson_claim_amount(match):
+    """Coulson line amount for the current matched note. Zero when nothing is filed."""
+    match = match or {}
+    state = str(match.get("state") or "")
+    if state in ("", "not_filed", "not_applicable"):
+        return 0.0
+    amount = round2(match.get("matchedAmount"))
+    if amount > 0:
+        return amount
+    current = str(match.get("currentClaimNumber") or "").strip()
+    total = 0.0
+    for step in match.get("trail") or []:
+        if current and str(step.get("claimNumber") or "").strip() != current:
+            continue
+        total = round2(total + _num(step.get("amount")))
+    return round2(total)
+
+
+def coulson_amount_mismatch(eligible, coulson_amount):
+    """True when both amounts are present and they differ by more than one rupee."""
+    coulson_amount = round2(coulson_amount)
+    if coulson_amount <= 0:
+        return False
+    return abs(round2(eligible) - coulson_amount) > 1
+
+
+async def write_coulson_amounts(db, index=None):
+    """Store the Coulson amount on each matched register claim.
+
+    eligibleClaim stays the dealer's scheme amount. A difference is flagged so
+    the Claims desk can list the mismatch. Manual claims are left alone.
+    """
+    if index is None:
+        index = await register_match_index(db, relink=False)
+    claims = [c async for c in db.claims.find({"manual": {"$ne": True}})]
+    lead_ids = list({c.get("leadId") for c in claims if c.get("leadId")})
+    leads = {}
+    if lead_ids:
+        async for lead in db.leads.find(
+            {"leadId": {"$in": lead_ids}},
+            {"leadId": 1, "chassisNumber": 1, "invoiceNumber": 1, "units": 1, "_id": 0},
+        ):
+            leads[lead.get("leadId")] = lead
+    patched = []
+    for c in claims:
+        lead = leads.get(c.get("leadId")) or {}
+        chassis = c.get("chassisNumber") or ""
+        if not chassis and c.get("unitSno"):
+            try:
+                want_unit = int(c.get("unitSno"))
+            except (TypeError, ValueError):
+                want_unit = None
+            for unit in lead.get("units") or []:
+                if not isinstance(unit, dict):
+                    continue
+                try:
+                    got_unit = int(unit.get("unitSno") or 0)
+                except (TypeError, ValueError):
+                    got_unit = 0
+                if want_unit is not None and got_unit == want_unit:
+                    chassis = unit.get("chassisNumber") or ""
+                    break
+        if not chassis:
+            chassis = lead.get("chassisNumber") or ""
+        invoice = c.get("invoiceNumber") or lead.get("invoiceNumber") or ""
+        match = match_state(
+            index, c.get("leadId") or "", c.get("componentKey") or "",
+            chassis=chassis, invoice=invoice,
+            manual_claim_number=c.get("manualOemClaimNumber") or "",
+            manual_line_id=c.get("manualOemLineId") or "")
+        eligible = round2(c.get("eligibleClaim") if c.get("eligibleClaim") is not None else c.get("claimAmount"))
+        amount = coulson_claim_amount(match)
+        mismatch = coulson_amount_mismatch(eligible, amount)
+        if c.get("coulsonAmount") == amount and bool(c.get("amountMismatch")) == mismatch:
+            continue
+        await db.claims.update_one(
+            {"_id": c["_id"]},
+            {"$set": {"coulsonAmount": amount, "amountMismatch": mismatch}})
+        c["coulsonAmount"] = amount
+        c["amountMismatch"] = mismatch
         c.pop("_id", None)
         patched.append(c)
     return patched

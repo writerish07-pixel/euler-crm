@@ -705,7 +705,13 @@ def lead_actions(lead, act=None):
         "canClose": active and not is_exec,                # close exit path (incl. delivered)
         # Cancel is the LOST exit. A delivered vehicle is not a cancellation — that
         # is a buyback, which this app has no ledger for — so it stops at delivery.
-        "canCancel": active and not delivered and not is_exec,
+        # Manual cancel is only for a lead Coulson does not have. A billed
+        # invoice is cancelled from the Coulson cancel queue after Euler voids it.
+        # A delivered file can be cancelled only from that queue.
+        "canCancel": active and not is_exec and (
+            bool((lead or {}).get("oemCancelPending"))
+            or (not delivered and not _lead_in_coulson(lead))
+        ),
         # Owner-only once the customer has paid: cancelling a funded booking is a
         # refund decision, not a sales-desk one.
         "cancelNeedsOwner": _cancel_money(lead)["hasMoney"],
@@ -963,11 +969,17 @@ async def _apply_sold_vehicle_ids():
         logging.exception("OEM Sold cancel-invoice delink failed")
         delinked = {}
         delink_error = str(e) or "delink_failed"
+    try:
+        queued = await oem_sync.queue_cancelled_invoice_leads(db)
+    except Exception:
+        logging.exception("OEM cancelled-invoice queue failed")
+        queued = {}
     stamped = await oem_sync.apply_sold_vehicle_ids_to_leads(
         db, on_body_adopted=_reprice_after_sold_body,
         on_variants_corrected=_reprice_exact_variant_units)
     reopened = await _reopen_incomplete_oem_auto_delivered()
     auto = await _auto_deliver_oem_sold_leads()
+    stamped["oemCancelQueued"] = (queued or {}).get("queued") or 0
     stamped["delinkedCount"] = (delinked or {}).get("cleared") or 0
     stamped["delinkedIds"] = (delinked or {}).get("clearedIds") or []
     stamped["invoiceMissingCount"] = (delinked or {}).get("flagged") or 0
@@ -3113,9 +3125,48 @@ def _executive_name_matches(user, executive) -> bool:
     return False
 
 
+def _lead_in_coulson(lead) -> bool:
+    """True when OEM billing has this file. Manual cancel is for app-only leads."""
+    row = lead or {}
+    if row.get("oemCancelPending"):
+        return True
+    if row.get("oemInvoiced") or row.get("oemBillingCreated") or row.get("oemAutoDelivered"):
+        return True
+    if oem_sync.lead_chassis_list(row) and (row.get("oemInvoiced") or row.get("invoiceNumber")):
+        return bool(row.get("oemSoldSyncedAt") or row.get("oemInvoiced"))
+    return False
+
+
+def _register_keeps_billed_file(lead) -> bool:
+    """A booked or delivered file stays on the Lead Register.
+
+    dealApprovalPending hides a discounted enquiry that is not a booking yet.
+    OEM Billing still shows that lead once the chassis is billed. Hiding the
+    billed file makes Lead Register search miss a lead the billing page names.
+    """
+    return _is_booked_lead(lead)
+
+
 def _on_staff_register(lead) -> bool:
-    """Discounted deals waiting on Approvals are not a Lead Register file yet."""
-    return not bool((lead or {}).get("dealApprovalPending"))
+    """Discounted deals waiting on Approvals are not a Lead Register file yet.
+
+    Once the file is booked or delivered it stays visible, including an OEM
+    billed retail whose approval flag was left set.
+    """
+    if not bool((lead or {}).get("dealApprovalPending")):
+        return True
+    return _register_keeps_billed_file(lead)
+
+
+def _lead_register_visibility_query() -> dict:
+    """Mongo filter matching `_on_staff_register` for the register list."""
+    return {"$or": [
+        {"dealApprovalPending": {"$ne": True}},
+        {"bookingDate": {"$nin": [None, ""]}},
+        {"bookingId": {"$nin": [None, ""]}},
+        {"deliveryStatus": {"$regex": "^delivered$", "$options": "i"}},
+        {"currentStatus": {"$regex": "book|finance|deliver|close won", "$options": "i"}},
+    ]}
 
 
 def _is_followup_enquiry(lead) -> bool:
@@ -4380,8 +4431,28 @@ async def cancellations_report(period: str = "month", executive: str = "",
         "byReason": group("reason"),
         "byStage": group("stage"),
         "events": events[:500],
+        "oemCancelled": await _oem_cancel_queue(user),
         "generatedAt": now_iso(),
     }
+
+
+async def _oem_cancel_queue(user) -> list:
+    """Leads whose Coulson invoice was cancelled and still need a desk action."""
+    rows = []
+    async for lead in db.leads.find(
+            {"oemCancelPending": True, "dealCancelled": {"$ne": True}},
+            {"_id": 0, "leadId": 1, "customerName": 1, "mobile": 1, "executive": 1,
+             "currentStatus": 1, "interestedModel": 1, "variant": 1,
+             "oemCancelInvoice": 1, "oemCancelChassis": 1, "oemCancelDate": 1,
+             "chassisNumber": 1, "invoiceNumber": 1, "customerOutstanding": 1,
+             "excessReceived": 1, "totalReceived": 1}):
+        rows.append(lead)
+    if (user or {}).get("role") == "executive":
+        rows = _leads_for_executive(rows, user)
+    elif _is_scoped_sales(user):
+        rows = await _leads_for_scoped_viewer(rows, user)
+    rows.sort(key=lambda r: str(r.get("oemCancelDate") or ""), reverse=True)
+    return [clean(r) for r in rows]
 
 
 # Who may open the OEM board. The owner is included so you can see exactly what
@@ -5189,6 +5260,10 @@ def _lead_search_or(q):
         {"customerName": {"$regex": safe, "$options": "i"}},
         {"mobile": {"$regex": safe, "$options": "i"}},
         {"leadId": {"$regex": safe, "$options": "i"}},
+        {"chassisNumber": {"$regex": safe, "$options": "i"}},
+        {"invoiceNumber": {"$regex": safe, "$options": "i"}},
+        {"units.chassisNumber": {"$regex": safe, "$options": "i"}},
+        {"units.invoiceNumber": {"$regex": safe, "$options": "i"}},
     ]
     # Only text that looks like a phone number (digits with + - ( ) . or
     # spaces) also searches the mobile by its digits. A lead ID or name with
@@ -5212,9 +5287,10 @@ async def list_leads(status: Optional[str] = None, q: Optional[str] = None,
                      executive: Optional[str] = None,
                      user=Depends(current_user)):
     await _ensure_pending_deals_parked()
-    query = {"dealApprovalPending": {"$ne": True}}
+    await _release_billed_deal_flags()
+    clauses = [_lead_register_visibility_query()]
     if status and status != "all":
-        query["currentStatus"] = status
+        clauses.append({"currentStatus": status})
     # Outstanding register: leads still owed by the customer.
     # Field roles (ASM/RM) must not learn who owes via this filter — strip money
     # after the query would still reveal debtors by presence in the list.
@@ -5222,10 +5298,11 @@ async def list_leads(status: Optional[str] = None, q: Optional[str] = None,
         role = ((user or {}).get("role") or "").strip().lower()
         if role in authmod.FIELD_ROLES:
             raise HTTPException(403, "Lead Outstanding register is not available for field roles")
-        query["customerOutstanding"] = {"$gt": 0.01}
+        clauses.append({"customerOutstanding": {"$gt": 0.01}})
     search_or = _lead_search_or(q)
     if search_or:
-        query["$or"] = search_or
+        clauses.append({"$or": search_or})
+    query = {"$and": clauses}
     cap = 3000
     if limit is not None:
         try:
@@ -5833,11 +5910,43 @@ async def _park_pending_booking_deal_leads() -> int:
             ids.append(lid)
     if not ids:
         return 0
+    pending = []
+    async for lead in db.leads.find(
+            {"leadId": {"$in": ids}},
+            {"leadId": 1, "currentStatus": 1, "deliveryStatus": 1,
+             "bookingDate": 1, "bookingId": 1, "dealApprovalPending": 1}):
+        if _register_keeps_billed_file(lead):
+            if lead.get("dealApprovalPending"):
+                await db.leads.update_one(
+                    {"leadId": lead.get("leadId")},
+                    {"$set": {"dealApprovalPending": False}})
+            continue
+        if lead.get("dealApprovalPending"):
+            continue
+        pending.append(lead.get("leadId"))
+    if not pending:
+        return 0
     res = await db.leads.update_many(
-        {"leadId": {"$in": ids}, "dealApprovalPending": {"$ne": True}},
+        {"leadId": {"$in": pending}, "dealApprovalPending": {"$ne": True}},
         {"$set": {"dealApprovalPending": True}},
     )
     return int(getattr(res, "modified_count", 0) or 0)
+
+
+async def _release_billed_deal_flags() -> int:
+    """A booked or delivered file must not stay hidden by a leftover approval flag."""
+    released = 0
+    async for lead in db.leads.find(
+            {"dealApprovalPending": True},
+            {"leadId": 1, "currentStatus": 1, "deliveryStatus": 1,
+             "bookingDate": 1, "bookingId": 1}):
+        if not _register_keeps_billed_file(lead):
+            continue
+        await db.leads.update_one(
+            {"leadId": lead.get("leadId")},
+            {"$set": {"dealApprovalPending": False}})
+        released += 1
+    return released
 
 
 async def _ensure_pending_deals_parked():
@@ -5849,8 +5958,11 @@ async def _ensure_pending_deals_parked():
             return
         try:
             n = await _park_pending_booking_deal_leads()
+            released = await _release_billed_deal_flags()
             if n:
                 logging.info("PARK_PENDING_DEAL_LEADS: %s", n)
+            if released:
+                logging.info("RELEASE_BILLED_DEAL_FLAGS: %s", released)
             _park_pending_deals_done = True
         except Exception:
             logging.exception("PARK_PENDING_DEAL_LEADS_ERROR")
@@ -11262,11 +11374,16 @@ async def cancel_lead(lead_id: str, body: CancelIn, act=Depends(actor), _desk=De
     """
     lead = await get_lead_or_404(lead_id)
     await _require_lead_visible(lead, act)
-    if _is_delivered(lead):
+    oem_cancel = bool(lead.get("oemCancelPending"))
+    if _is_delivered(lead) and not oem_cancel:
         raise HTTPException(
             409, "This vehicle is already delivered, so it cannot be cancelled. "
                  "A delivered vehicle coming back is a buyback, which is handled outside the lead.")
-    _require_action(lead, "canCancel", "cancelling (only Active, undelivered leads)", act)
+    if _lead_in_coulson(lead) and not oem_cancel:
+        raise HTTPException(
+            409, "Coulson still has this invoice. Cancel it in Coulson first. "
+                 "Manual cancel is only for a lead that is not in Coulson.")
+    _require_action(lead, "canCancel", "cancelling this lead", act)
 
     reason_text = str(body.cancelReason or "").strip()
     if not reason_text:
@@ -17812,6 +17929,7 @@ DEFAULT_CANCEL_REASONS = [
     {"reason": "Bought other brand", "revive": "never", "reviveAfterDays": 0},
     {"reason": "Duplicate lead", "revive": "never", "reviveAfterDays": 0},
     {"reason": "Other", "revive": "now", "reviveAfterDays": 0},
+    {"reason": "OEM invoice cancelled", "revive": "never", "reviveAfterDays": 0},
 ]
 
 
@@ -17850,6 +17968,15 @@ async def _seed_cancel_reasons() -> dict:
             doc["createdAt"] = now_iso()
             await db.cancel_reasons.insert_one(dict(doc))
             created.append(doc["reason"])
+    existing = await db.cancel_reasons.find_one(
+        {"reason": {"$regex": "^OEM invoice cancelled$", "$options": "i"}})
+    if not existing:
+        doc = _cancel_reason_doc(
+            {"reason": "OEM invoice cancelled", "revive": "never", "reviveAfterDays": 0})
+        doc["reasonId"] = await next_id("cancel_reason", "CR26")
+        doc["createdAt"] = now_iso()
+        await db.cancel_reasons.insert_one(doc)
+        created.append(doc["reason"])
     return {"created": created, "count": await db.cancel_reasons.count_documents({})}
 
 
@@ -19827,6 +19954,10 @@ async def list_claims(month: Optional[str] = None, year: Optional[str] = None):
             manual_line_id=row.get("manualOemLineId") or "")
         row, _ = oem_claims.overlay_register_from_oem(row, match)
         row["oemMatch"] = match
+        coulson_amount = oem_claims.coulson_claim_amount(match)
+        row["coulsonAmount"] = coulson_amount
+        row["amountMismatch"] = oem_claims.coulson_amount_mismatch(
+            row.get("eligibleClaim"), coulson_amount)
         row["ageingDays"] = _claim_ageing_days(
             row.get("submittedDate", ""), row.get("claimStatus", ""), row.get("approvedDate", ""))
         result[i] = row
@@ -20332,9 +20463,10 @@ class ClaimReceiptIn(BaseModel):
 async def book_claim_receipts_from_coulson():
     """Book money already paid in Coulson. Credit Note Generated and Settled only."""
     docs = await oem_claims.book_coulson_receipts(db)
-    for doc in docs:
+    amount_docs = await oem_claims.write_coulson_amounts(db)
+    for doc in docs + amount_docs:
         await sheet_sync("claims", doc)
-    return {"ok": True, "booked": len(docs)}
+    return {"ok": True, "booked": len(docs), "amounts": len(amount_docs)}
 
 
 @api.post("/claims/receipt")

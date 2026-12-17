@@ -11,7 +11,7 @@ import {
 import {
   appClaimFiles, chassisKey, chassisTrail, coulsonClaimNumbers, coulsonClaimTrail, coulsonRegisterCounts,
   eulerChassisList, eulerFile, groupCoulsonByChassis, liveCoulsonRows,
-  missingFromApp, missingFromCoulson, registerStatus,
+  claimAmountMismatch, claimIsComplete, missingFromApp, missingFromCoulson, registerStatus,
 } from "../lib/claimsDeskList";
 import { PageHeader, Table, Badge, Button, Card, Input } from "../components/ui";
 import { useLeadDrawer, LeadLink } from "../components/LeadLink";
@@ -73,6 +73,7 @@ export default function ClaimsDesk() {
   const [settle, setSettle] = useState(null);
 
   const tab = params.get("tab") === "coulson" ? "coulson" : "app";
+  const pile = params.get("pile") === "complete" ? "complete" : params.get("pile") === "mismatch" ? "mismatch" : "pending";
   const leadFilter = params.get("leadId") || "";
   const chassisFilter = params.get("chassis") || "";
   const invoiceFilter = params.get("invoice") || "";
@@ -151,6 +152,9 @@ export default function ClaimsDesk() {
   const coulsonNumbers = useMemo(() => coulsonClaimNumbers(euler), [euler]);
   const appVisible = appFiles.filter((file) => {
     if (missingOnly && !missingFromCoulson(file, coulsonNumbers, !loading)) return false;
+    if (tab === "app" && pile === "pending" && claimIsComplete(file)) return false;
+    if (tab === "app" && pile === "complete" && !claimIsComplete(file)) return false;
+    if (tab === "app" && pile === "mismatch" && !claimAmountMismatch(file)) return false;
     if (tab === "app" && statusFilter && file.coulson !== statusFilter && file.status !== statusFilter) return false;
     if (!missingOnly && !inPeriod(file.bookingDate, period)) return false;
     return matchesSearch([
@@ -308,6 +312,26 @@ export default function ClaimsDesk() {
       </div>
 
       {tab === "app" ? (
+        <div className="mb-3 flex flex-wrap gap-2" data-testid="claims-pile-tabs">
+          {[
+            ["pending", "Pending claims", appFiles.filter((file) => !claimIsComplete(file)).length],
+            ["complete", "Complete claims", appFiles.filter((file) => claimIsComplete(file)).length],
+            ["mismatch", "Amount mismatch", appFiles.filter((file) => claimAmountMismatch(file)).length],
+          ].map(([id, label, count]) => (
+            <button
+              key={id}
+              type="button"
+              data-testid={`claims-pile-${id}`}
+              onClick={() => setView({ pile: id === "pending" ? "" : id, status: "" })}
+              className={`rounded-lg px-3 py-1.5 text-sm font-medium ${pile === id ? "bg-cobalt text-white" : "bg-zinc-100 text-ink-soft"}`}
+            >
+              {label} · {count}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {tab === "app" ? (
         <div className="mb-3 flex flex-wrap gap-2" data-testid="claims-paid-filters">
           {[
             ["Credit Note Generated", "Credit note"],
@@ -399,7 +423,13 @@ export default function ClaimsDesk() {
                   </div>
                 ) },
                 { key: "what", label: "What", render: (file) => file.component },
-                { key: "due", label: "Still due", align: "right", mono: true, render: (file) => inr(file.due) },
+                { key: "due", label: "Still due", align: "right", mono: true, render: (file) => (
+                  <div>
+                    <div>{inr(file.due)}</div>
+                    {file.coulsonAmount > 0 ? <div className="text-[11px] text-ink-faint">Coulson {inr(file.coulsonAmount)}</div> : null}
+                    {claimAmountMismatch(file) ? <div className="text-[11px] text-rose-700">Amount differs</div> : null}
+                  </div>
+                ) },
                 { key: "status", label: "Coulson status", render: (file) => (
                   <div>
                     <div>{file.coulson}</div>
@@ -589,7 +619,8 @@ function SchemeDetail({ file, isMoneyDesk, onMatch, onReceipt, onSettle, onDrop,
             {row.leadId} · {file.component} · {file.chassis || "chassis missing"} · {file.invoice || "invoice missing"}
           </div>
           <div className="text-sm text-ink-soft mt-2">
-            Eligible {inr(row.eligibleClaim)}. Received {inr(row.receivedAmount)}. Still due {inr(file.due)}.
+            Eligible {inr(row.eligibleClaim)}. Coulson {inr(row.coulsonAmount || 0)}. Received {inr(row.receivedAmount)}. Still due {inr(file.due)}.
+            {claimAmountMismatch(file) ? " Coulson amount differs from this claim." : ""}
             {" "}{file.status}.
             {ageText(file.days, file.since) ? ` ${ageText(file.days, file.since)}.` : ""}
           </div>

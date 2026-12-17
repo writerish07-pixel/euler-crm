@@ -21,11 +21,14 @@ corrupt every report that sums `eligibleClaim - receivedAmount`. A test pins thi
 Filing **status, dates and claim reference** do follow Euler: when a register row
 matches a live debit note, `claimStatus` becomes Submitted / Approved / Rejected,
 `claimReference` takes the Coulson number, and empty submitted/approved dates fill
-from the note. `eligibleClaim` and `claimAmount` stay the dealer's. `receivedAmount`
-is booked when the matched note is **Credit Note Generated** or **Settled**, capped
-at that file's eligible amount. **Bill Posted in SAP** and **Sales Invoice Generated**
-are not paid yet. The claim sync, the 15-minute Coulson pull, and opening Claims
-all run that booking, so a paid note does not wait for a manual receipt.
+from the note. `eligibleClaim` and `claimAmount` stay the dealer's. The matched
+Coulson line amount is stored as `coulsonAmount`. When that amount differs from
+`eligibleClaim` by more than ₹1, `amountMismatch` is set and Claims lists the file
+on the amount-mismatch tab. `receivedAmount` is booked when the matched note is
+**Credit Note Generated** or **Settled**, capped at that file's eligible amount.
+**Bill Posted in SAP** and **Sales Invoice Generated** are not paid yet. The claim
+sync, the 15-minute Coulson pull, and opening Claims all run that booking, so a
+paid note does not wait for a manual receipt.
 
 The two are compared in four places:
 
@@ -46,9 +49,11 @@ to `insuranceBenefit`.
 ## The two-way cross-check
 
 Each register row carries an `oemMatch` state. The mirror does not copy Coulson
-line amounts onto `eligibleClaim`. It does book `receivedAmount` when the matched
-note is Credit Note Generated or Settled, and it stamps filing status / dates /
-the Coulson claim number so the Scheme Claim Register STATUS column matches the OEM app.
+line amounts onto `eligibleClaim`. It does store that Coulson amount on
+`coulsonAmount`, flag `amountMismatch` when the two differ, book `receivedAmount`
+when the matched note is Credit Note Generated or Settled, and stamp filing
+status / dates / the Coulson claim number so the Scheme Claim Register STATUS
+column matches the OEM app.
 
 | State | Colour | Means | Do |
 |---|---|---|---|

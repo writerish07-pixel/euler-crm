@@ -2871,6 +2871,10 @@ OEM_BILLING_LEAD_PROJ = {
     "cancelledInvoiceNumber": 1,
     "cancelledInvoices": 1,
     "rebilledInvoiceNumber": 1,
+    "oemCancelPending": 1,
+    "oemCancelInvoice": 1,
+    "oemCancelChassis": 1,
+    "oemCancelDate": 1,
     "motorNumber": 1,
     "batteryNumber": 1,
     "soldDate": 1,
@@ -3644,6 +3648,100 @@ async def delink_cancelled_sold_invoices(db):
         stats["cleared"] += 1
         stats["clearedIds"].append(lid)
     return stats
+
+
+def _lead_cancel_invoice_hit(lead, cancelled_only, cancelled_invoices):
+    """Chassis or invoice on this lead that Coulson cancelled and did not rebill."""
+    held = lead_chassis_list(lead)
+    for ch in held:
+        if ch in cancelled_only:
+            invs = sorted(cancelled_invoices.get(ch) or [])
+            return ch, (invs[-1] if invs else str((lead or {}).get("invoiceNumber") or ""))
+    invoices = []
+    for raw in (
+        (lead or {}).get("invoiceNumber"),
+        (lead or {}).get("cancelledInvoiceNumber"),
+    ):
+        inv = _norm_invoice(raw)
+        if inv:
+            invoices.append(inv)
+    for unit in (lead or {}).get("units") or []:
+        if not isinstance(unit, dict):
+            continue
+        inv = _norm_invoice(unit.get("invoiceNumber") or unit.get("cancelledInvoiceNumber"))
+        if inv:
+            invoices.append(inv)
+    cancelled_nums = set()
+    for nums in cancelled_invoices.values():
+        cancelled_nums.update(nums)
+    for inv in invoices:
+        if inv in cancelled_nums:
+            chassis = next((ch for ch, nums in cancelled_invoices.items() if inv in nums), "")
+            if chassis and chassis not in cancelled_only and chassis in set(held):
+                continue
+            return chassis or (held[0] if held else ""), inv
+    return "", ""
+
+
+async def queue_cancelled_invoice_leads(db):
+    """Put leads with a cancelled Coulson invoice on the cancel queue.
+
+    A live rebill clears the queue. Already-cancelled leads stay on the
+    cancellation history and leave the action queue. Nothing here cancels the
+    lead; the desk takes the action from the cancel register.
+    """
+    sold = [r async for r in db.oem_sold.find({})]
+    cancelled_rows = [r async for r in db.oem_cancelled_invoices.find({})]
+    invoice_rows = [r async for r in db.oem_invoices.find({})]
+    cancelled_only = cancelled_chassis_without_live_rebill(sold, cancelled_rows, invoice_rows)
+    cancelled_invoices = {}
+    cancelled_dates = {}
+    for row in cancelled_rows:
+        ch = _norm_chassis((row or {}).get("chassis"))
+        inv = _row_invoice(row)
+        if ch and inv:
+            cancelled_invoices.setdefault(ch, set()).add(inv)
+        day = str((row or {}).get("cancelledDate") or (row or {}).get("soldDate")
+                  or (row or {}).get("invoiceDate") or "")[:10]
+        if inv and day:
+            cancelled_dates[inv] = day
+    leads = await load_oem_billing_leads(db)
+    queued = []
+    cleared = 0
+    for lead in leads:
+        lid = (lead or {}).get("leadId")
+        if not lid:
+            continue
+        if _lead_is_cancelled(lead) or lead.get("dealCancelled"):
+            if lead.get("oemCancelPending"):
+                await db.leads.update_one(
+                    {"leadId": lid},
+                    {"$unset": {"oemCancelPending": "", "oemCancelInvoice": "",
+                                "oemCancelChassis": "", "oemCancelDate": ""}})
+                cleared += 1
+            continue
+        chassis, invoice = _lead_cancel_invoice_hit(lead, cancelled_only, cancelled_invoices)
+        if chassis or invoice:
+            patch = {
+                "oemCancelPending": True,
+                "oemCancelChassis": chassis,
+                "oemCancelInvoice": invoice,
+                "oemCancelDate": cancelled_dates.get(invoice) or datetime.now(IST).date().isoformat(),
+            }
+            if (lead.get("oemCancelPending") and lead.get("oemCancelInvoice") == invoice
+                    and lead.get("oemCancelChassis") == chassis):
+                queued.append(lid)
+                continue
+            await db.leads.update_one({"leadId": lid}, {"$set": patch})
+            queued.append(lid)
+            continue
+        if lead.get("oemCancelPending"):
+            await db.leads.update_one(
+                {"leadId": lid},
+                {"$unset": {"oemCancelPending": "", "oemCancelInvoice": "",
+                            "oemCancelChassis": "", "oemCancelDate": ""}})
+            cleared += 1
+    return {"queued": len(queued), "cleared": cleared, "leadIds": queued}
 
 
 def _delivered_missing_vehicle_ids(lead):

@@ -2401,3 +2401,97 @@ async def test_showroom_admin_can_switch_individual_to_b2b(client):
     assert back.status_code == 200, back.text
     assert back.json()["customerType"] == "Individual"
     assert not (back.json().get("gstin") or "")
+
+
+@pytest.mark.asyncio
+async def test_delivered_oem_lead_stays_on_register_when_approval_flag_is_set(client):
+    """OEM Billing can name a delivered lead that Lead Register search must still find."""
+    await server.db.leads.delete_many({"leadId": "LD26000271"})
+    await server.db.leads.insert_one({
+        "leadId": "LD26000271",
+        "customerName": "Kamal Sharma",
+        "mobile": "9981038526",
+        "accountStatus": "Active",
+        "currentStatus": "Delivered",
+        "deliveryStatus": "Delivered",
+        "deliveryDate": "2026-12-14",
+        "bookingDate": "2026-12-14",
+        "chassisNumber": "MD9EVGAD26M217201",
+        "invoiceNumber": "AF-122-I26270320",
+        "interestedModel": "Turbo Max",
+        "variant": "Maxx (FB)",
+        "dealApprovalPending": True,
+        "oemInvoiced": True,
+    })
+    listed = (await client.get("/api/leads", params={"q": "LD26000271"})).json()
+    assert any(row.get("leadId") == "LD26000271" for row in listed)
+    by_chassis = (await client.get("/api/leads", params={"q": "MD9EVGAD26M217201"})).json()
+    assert any(row.get("leadId") == "LD26000271" for row in by_chassis)
+    parked = await server.db.leads.find_one({"leadId": "LD26000271"})
+    assert parked.get("dealApprovalPending") is not True
+
+
+@pytest.mark.asyncio
+async def test_cancelled_coulson_invoice_queues_the_lead_and_blocks_manual_cancel(client):
+    chassis = "MD9CANCELQ01"
+    await server.db.oem_cancelled_invoices.delete_many({"chassis": chassis})
+    await server.db.oem_sold.delete_many({"chassis": chassis})
+    await server.db.leads.delete_many({"leadId": "LD-OEM-CANCEL"})
+    await server.db.leads.insert_one({
+        "leadId": "LD-OEM-CANCEL",
+        "customerName": "Cancel Queue",
+        "mobile": "9812200099",
+        "accountStatus": "Active",
+        "currentStatus": "Delivered",
+        "deliveryStatus": "Delivered",
+        "bookingDate": "2026-12-01",
+        "chassisNumber": chassis,
+        "invoiceNumber": "AF-CANCEL-1",
+        "oemInvoiced": True,
+        "totalReceived": 0,
+    })
+    await server.db.oem_cancelled_invoices.insert_one({
+        "chassis": chassis,
+        "invoiceNumber": "AF-CANCEL-1",
+        "invoiceStatus": "CANCELLED",
+        "soldDate": "2026-12-02",
+    })
+    queued = await oem_sync.queue_cancelled_invoice_leads(server.db)
+    assert "LD-OEM-CANCEL" in queued["leadIds"]
+    lead = await server.db.leads.find_one({"leadId": "LD-OEM-CANCEL"})
+    assert lead.get("oemCancelPending") is True
+    report = (await client.get("/api/reports/cancellations", params={"period": "all"})).json()
+    assert any(row.get("leadId") == "LD-OEM-CANCEL" for row in report.get("oemCancelled") or [])
+
+    blocked = await client.post("/api/leads/LD-OEM-CANCEL/cancel", json={
+        "cancelReason": "OEM invoice cancelled",
+    })
+    # The queue is the action path. Delivered Coulson cancels are allowed from it.
+    assert blocked.status_code == 200, blocked.text
+    done = await server.db.leads.find_one({"leadId": "LD-OEM-CANCEL"})
+    assert done.get("dealCancelled") is True
+
+    await server.db.leads.insert_one({
+        "leadId": "LD-OEM-LIVE",
+        "customerName": "Still In Coulson",
+        "mobile": "9812200088",
+        "accountStatus": "Active",
+        "currentStatus": "Booked",
+        "bookingDate": "2026-12-03",
+        "chassisNumber": "MD9LIVEQ01",
+        "invoiceNumber": "AF-LIVE-1",
+        "oemInvoiced": True,
+    })
+    refused = await client.post("/api/leads/LD-OEM-LIVE/cancel", json={"cancelReason": "Not reachable"})
+    assert refused.status_code == 409, refused.text
+    assert "Coulson" in refused.json()["detail"]
+
+    app_only = await client.post("/api/leads", json={
+        "customerName": "App Only", "mobile": "9812200077",
+        "interestedModel": "Turbo", "variant": "Range Maxx", "executive": "Amit",
+    })
+    assert app_only.status_code == 200, app_only.text
+    manual = await client.post(
+        f"/api/leads/{app_only.json()['leadId']}/cancel",
+        json={"cancelReason": "Not reachable"})
+    assert manual.status_code == 200, manual.text

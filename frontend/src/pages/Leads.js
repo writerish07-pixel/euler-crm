@@ -4,7 +4,6 @@ import { Plus, ChevronRight, Upload } from "lucide-react";
 import ReportActions from "../components/ReportActions";
 import { toast } from "sonner";
 import { get, apiErrorMessage } from "../lib/api";
-import { loadList } from "../lib/loadList";
 import { inr } from "../lib/format";
 import { PageHeader, Button, Table, Badge, Input, Select } from "../components/ui";
 import LeadDrawer from "./LeadDrawer";
@@ -31,6 +30,8 @@ export default function Leads({ followup = false }) {
   const [executive, setExecutive] = useState(() => searchParams.get("executive") || "");
   const fromField = searchParams.get("from") === "field";
   const [q, setQ] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [elsewhere, setElsewhere] = useState("");
   const [active, setActive] = useState(null);
   const [proceed, setProceed] = useState(null);
   const [showNew, setShowNew] = useState(false);
@@ -47,13 +48,48 @@ export default function Leads({ followup = false }) {
 
   const load = useCallback(() => {
     const seq = ++loadSeq.current;
-    const setIfLatest = (rows) => { if (seq === loadSeq.current) setLeads(rows); };
-    return loadList("/leads", setIfLatest, {
+    const params = {
       status, q: searchQ || undefined, ...period.params,
       ...(followup ? { followup: 1 } : {}),
       ...(!followup && outstandingOnly ? { outstanding: 1 } : {}),
       ...(executive ? { executive } : {}),
-    }, followup ? "Could not load follow-up leads" : "Could not load leads");
+    };
+    return get("/leads", params)
+      .then((data) => {
+        if (seq !== loadSeq.current) return Array.isArray(data) ? data : [];
+        const rows = Array.isArray(data) ? data : [];
+        setLeads(rows);
+        setLoadError("");
+        if (!followup && searchQ && rows.length === 0) {
+          get("/leads", { q: searchQ, scope: "all", status: "all" })
+            .then((all) => {
+              if (seq !== loadSeq.current) return;
+              const hit = Array.isArray(all) ? all[0] : null;
+              if (!hit) {
+                setElsewhere("");
+                return;
+              }
+              const booked = /book|finance|deliver|close won/i.test(hit.currentStatus || "")
+                || hit.deliveryStatus === "Delivered" || hit.bookingDate;
+              setElsewhere(booked
+                ? `${hit.leadId} is on this register as ${hit.currentStatus || "Booked"}.`
+                : `${hit.leadId} is on Follow-up Lead Register as ${hit.currentStatus || "New"}.`);
+            })
+            .catch(() => { if (seq === loadSeq.current) setElsewhere(""); });
+        } else {
+          setElsewhere("");
+        }
+        return rows;
+      })
+      .catch((err) => {
+        if (seq !== loadSeq.current) return [];
+        setLeads([]);
+        setElsewhere("");
+        const message = apiErrorMessage(err, followup ? "Could not load follow-up leads" : "Could not load leads");
+        setLoadError(message);
+        toast.error(message);
+        return [];
+      });
   }, [status, searchQ, period.params, followup, outstandingOnly, executive]);
 
   useEffect(() => { load(); }, [load]);
@@ -317,9 +353,11 @@ export default function Leads({ followup = false }) {
         onRowClick={(r) => openLead(r)}
         columns={columns}
         rows={shown}
-        empty={q.trim()
-          ? `Nothing matches “${q.trim()}”. Check the spelling or the last digits of the mobile, or pick another month.`
-          : (followup ? "No follow-up enquiries match this filter" : "No booked files match this filter")}
+        empty={loadError
+          ? loadError
+          : q.trim()
+            ? (elsewhere || `Nothing matches “${q.trim()}”. Check the spelling or the last digits of the mobile, or pick another month.`)
+            : (followup ? "No follow-up enquiries match this filter" : "No booked files match this filter")}
       />
 
       {active && (
