@@ -1569,6 +1569,7 @@ async def sync_claims(db, *, detail_budget=250, token=None):
     # Rejections only matter once we know whether anyone refiled them.
     needs_resubmission = await annotate_resubmissions(db)
     register_docs = await apply_oem_filing_to_register(db)
+    register_docs.extend(await book_coulson_receipts(db))
 
     mirrored = await coll.count_documents({"missingFromOem": {"$ne": True}})
     incomplete = bool(expected is not None and mirrored < expected)
@@ -2024,6 +2025,10 @@ def _state_from_hits(hits):
         state = "not_filed"
     current = pick.get("claimNumber") or ""
     trail = claim_trail(hits, current)
+    matched_amount = round2(sum(
+        _num(hit.get("amount")) for hit in hits
+        if str(hit.get("claimNumber") or "").strip() == current
+    ))
     detail = ""
     if state == "rejected":
         older = [t["claimNumber"] for t in trail if t["claimNumber"] != current]
@@ -2046,6 +2051,7 @@ def _state_from_hits(hits):
         "currentClaimNumber": current,
         "trail": trail,
         "oemStatus": pick.get("oemStatus") or "",
+        "matchedAmount": matched_amount,
         "filedAmount": round2(sum(_num(h.get("amount")) for h in hits)),
         "stageLabel": pick.get("stageLabel") or "",
         "stageDays": _as_int(pick.get("stageDays")),
@@ -2349,6 +2355,125 @@ async def apply_oem_filing_to_register(db, index=None, *, lead_ids=None, relink=
         c.pop("_id", None)
         patched.append(c)
     return patched
+
+
+PAID_OEM_STATUSES = ("Credit Note Generated", "Settled")
+
+
+def coulson_paid_amount(match, eligible):
+    """Amount Coulson has already paid on this file.
+
+    Credit Note Generated is payment on the credit-note path. Settled is payment
+    on the SAP-bill path. Bill Posted in SAP and Sales Invoice Generated are not
+    paid yet. The line amount on the current note is the payment; it is capped at
+    the register's eligible amount so one debit note cannot book more than this file.
+    """
+    match = match or {}
+    status = str(match.get("oemStatus") or "").strip()
+    if status not in PAID_OEM_STATUSES:
+        return 0.0
+    eligible = round2(eligible)
+    paid = round2(match.get("matchedAmount"))
+    if paid <= 0:
+        current = str(match.get("currentClaimNumber") or "").strip()
+        for step in match.get("trail") or []:
+            if str(step.get("claimNumber") or "").strip() != current:
+                continue
+            if str(step.get("oemStatus") or "").strip() != status:
+                continue
+            paid = round2(paid + _num(step.get("amount")))
+    if paid <= 0:
+        paid = eligible
+    if eligible > 0:
+        return round2(min(paid, eligible))
+    return round2(paid)
+
+
+async def book_coulson_receipts(db, index=None):
+    """Mark money received when the matched Coulson note is paid.
+
+    Credit Note Generated and Settled mean the payment has landed. The claim sync
+    and the Claims page both call this, so a settled note does not wait for a
+    manual receipt. Bill Posted in SAP stays unpaid until the status is Settled.
+    """
+    if index is None:
+        index = await register_match_index(db, relink=False)
+    claims = [c async for c in db.claims.find({"manual": {"$ne": True}})]
+    lead_ids = list({c.get("leadId") for c in claims if c.get("leadId")})
+    leads = {}
+    if lead_ids:
+        async for lead in db.leads.find(
+            {"leadId": {"$in": lead_ids}},
+            {"leadId": 1, "chassisNumber": 1, "invoiceNumber": 1, "units": 1, "_id": 0},
+        ):
+            leads[lead.get("leadId")] = lead
+    booked = []
+    for c in claims:
+        if str(c.get("claimStatus") or "") == "Dropped":
+            continue
+        lead = leads.get(c.get("leadId")) or {}
+        chassis = c.get("chassisNumber") or ""
+        if not chassis and c.get("unitSno"):
+            try:
+                want_unit = int(c.get("unitSno"))
+            except (TypeError, ValueError):
+                want_unit = None
+            for unit in lead.get("units") or []:
+                if not isinstance(unit, dict):
+                    continue
+                try:
+                    got_unit = int(unit.get("unitSno") or 0)
+                except (TypeError, ValueError):
+                    got_unit = 0
+                if want_unit is not None and got_unit == want_unit:
+                    chassis = unit.get("chassisNumber") or ""
+                    break
+        if not chassis:
+            chassis = lead.get("chassisNumber") or ""
+        invoice = c.get("invoiceNumber") or lead.get("invoiceNumber") or ""
+        match = match_state(
+            index, c.get("leadId") or "", c.get("componentKey") or "",
+            chassis=chassis, invoice=invoice,
+            manual_claim_number=c.get("manualOemClaimNumber") or "",
+            manual_line_id=c.get("manualOemLineId") or "")
+        eligible = round2(c.get("eligibleClaim") if c.get("eligibleClaim") is not None else c.get("claimAmount"))
+        target = coulson_paid_amount(match, eligible)
+        already = round2(c.get("receivedAmount"))
+        if target <= already + 0.01:
+            continue
+        add = round2(target - already)
+        status = str(match.get("oemStatus") or "")
+        current = str(match.get("currentClaimNumber") or "")
+        reference = f"Coulson {status} {current}".strip()
+        prior = c.get("receipts") or []
+        if any(str(item.get("reference") or "") == reference and abs(_num(item.get("amount")) - add) < 0.01 for item in prior):
+            continue
+        received = round2(already + add)
+        claim_status = "Received" if eligible > 0 and received >= eligible - 0.01 else "Partial"
+        day = str(match.get("stageSinceDate") or "")[:10]
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
+            day = date_ist(now_ist())
+        receipt = {
+            "amount": add,
+            "date": day,
+            "reference": reference,
+            "recordedAt": now_iso(),
+            "source": "coulson",
+        }
+        patch = {
+            "receivedAmount": received,
+            "claimStatus": claim_status,
+            "claimReceivedDate": day,
+            "receipts": list(prior) + [receipt],
+            "lastUpdated": now_iso(),
+        }
+        if not str(c.get("approvedDate") or "").strip():
+            patch["approvedDate"] = day
+        await db.claims.update_one({"_id": c["_id"]}, {"$set": patch})
+        c.update(patch)
+        c.pop("_id", None)
+        booked.append(c)
+    return booked
 
 
 async def oem_only_lines(db, register_pairs):

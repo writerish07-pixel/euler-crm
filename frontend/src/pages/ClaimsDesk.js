@@ -81,7 +81,7 @@ export default function ClaimsDesk() {
 
   const load = useCallback(() => {
     setLoading(true);
-    return Promise.all([
+    return Promise.resolve(post("/claims/book-coulson-receipts", {}, { timeout: 60000 })).catch(() => null).then(() => Promise.all([
       get("/claims", {}, { timeout: 60000 })
         .then((r) => setScheme(Array.isArray(r) ? r : []))
         .catch((err) => {
@@ -95,7 +95,7 @@ export default function ClaimsDesk() {
           setEuler([]);
         }),
       get("/oem-claims/summary").then((r) => setSummary(r && !Array.isArray(r) ? r : null)).catch(() => setSummary(null)),
-    ]).finally(() => setLoading(false));
+    ])).finally(() => setLoading(false));
   }, []);
 
   useEffect(() => { load(); }, [load]);
@@ -151,6 +151,7 @@ export default function ClaimsDesk() {
   const coulsonNumbers = useMemo(() => coulsonClaimNumbers(euler), [euler]);
   const appVisible = appFiles.filter((file) => {
     if (missingOnly && !missingFromCoulson(file, coulsonNumbers, !loading)) return false;
+    if (tab === "app" && statusFilter && file.coulson !== statusFilter && file.status !== statusFilter) return false;
     if (!missingOnly && !inPeriod(file.bookingDate, period)) return false;
     return matchesSearch([
       file.customer, file.leadId, file.chassis, file.invoice, file.claimNo, file.component, file.coulson, file.status,
@@ -180,8 +181,6 @@ export default function ClaimsDesk() {
   const claimChassis = selectedChassis ? chassisTrail(selectedChassis, appFiles, coulsonRows) : null;
   const outstandingRows = scheme.filter((row) => Math.max(0, Number(row.eligibleClaim || 0) - Number(row.receivedAmount || 0)) > 0.01);
   const mirror = summary?.mirror || {};
-  const stillDue = appFiles.reduce((sum, file) => sum + file.due, 0);
-
   const openManual = () => {
     setManual(true);
     if (!leads.length) get("/leads", { scope: "all" }).then(setLeads).catch(() => setLeads([]));
@@ -308,6 +307,26 @@ export default function ClaimsDesk() {
         </button>
       </div>
 
+      {tab === "app" ? (
+        <div className="mb-3 flex flex-wrap gap-2" data-testid="claims-paid-filters">
+          {[
+            ["Credit Note Generated", "Credit note"],
+            ["Settled", "Settled"],
+            ["Bill Posted in SAP", "Bill posted in SAP"],
+          ].map(([status, label]) => (
+            <button
+              key={status}
+              type="button"
+              data-testid={`claims-paid-${status}`}
+              onClick={() => setParam("status", statusFilter === status ? "" : status)}
+              className={`rounded-lg border px-2.5 py-1.5 text-left text-xs ${statusFilter === status ? "border-cobalt bg-cobalt/5" : "border-line"}`}
+            >
+              <span className="font-semibold">{appFiles.filter((file) => file.coulson === status || file.status === status).length}</span> {label}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
       {tab === "app" ? <PeriodBar month={period.month} year={period.year} onChange={period.onChange} /> : null}
 
       {(leadFilter || chassisFilter || invoiceFilter || missingOnly || statusFilter) ? (
@@ -325,7 +344,7 @@ export default function ClaimsDesk() {
       {tab === "app" ? (
         <>
           <p className="mb-3 text-sm text-ink-soft" data-testid="claims-app-count">
-            {appVisible.length} claim files in this app. Still to collect {inr(stillDue)}.
+            {appVisible.length} claim files in this app. Still to collect {inr(appFiles.filter((file) => file.bucket !== "paid").reduce((sum, file) => sum + file.due, 0))}.
             {mirror.syncedAt ? ` Coulson synced ${fmtDate(String(mirror.syncedAt).slice(0, 10))}.` : ""}
           </p>
           <div className="space-y-2 md:hidden" data-testid="claims-mobile-list">
@@ -588,7 +607,7 @@ function SchemeDetail({ file, isMoneyDesk, onMatch, onReceipt, onSettle, onDrop,
               {relink ? "Relink" : schemeClaimJob(row) === "rejected" ? "Match refile" : "Match OEM claim"}
             </Button>
           ) : null}
-          {file.due > 0.01 ? <Button variant="secondary" onClick={onReceipt}>Record money</Button> : null}
+          {file.due > 0.01 && file.bucket !== "paid" ? <Button variant="secondary" onClick={onReceipt}>Record money</Button> : null}
           <Button variant="secondary" onClick={onSettle}>Update status</Button>
           {isMoneyDesk && row.componentKey === "oemExtraSupport" && row.claimStatus !== "Dropped" && Number(row.receivedAmount || 0) <= 0.01 ? (
             <button

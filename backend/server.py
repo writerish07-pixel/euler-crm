@@ -19624,8 +19624,9 @@ async def list_claims(month: Optional[str] = None, year: Optional[str] = None):
     live scheme display drops to zero or the lead leaves the book/deliver/finance filter.
 
     After the Euler mirror is attached, filing status / dates / claim reference follow
-    the OEM debit note. eligibleClaim / claimAmount / receivedAmount are never taken
-    from Coulson.
+    the OEM debit note. eligibleClaim and claimAmount stay the dealer's. receivedAmount
+    is filled by book_coulson_receipts when the matched note is Credit Note Generated
+    or Settled. Bill Posted in SAP is not paid yet.
 
     This is a read. Relink, sheet writes, and recompute belong on claim sync / Match —
     doing them here timed out the page and the UI then showed an empty register.
@@ -19809,8 +19810,8 @@ async def list_claims(month: Optional[str] = None, year: Optional[str] = None):
             row["invoiceNumber"] = lead.get("invoiceNumber") or row.get("invoiceNumber") or ""
 
     # Cross-check every register row against what Euler actually holds. Filing
-    # status/dates/reference follow the OEM note; money on the register is not
-    # overwritten (Owner Commercial, Dealer Earnings, OEM Claim Dashboard).
+    # status/dates/reference follow the OEM note. Received money is booked
+    # separately when that note is Credit Note Generated or Settled.
     for i, row in enumerate(result):
         if row.get("manual"):
             # Manual and executive-incentive claims are not filed as scheme lines in
@@ -20325,6 +20326,15 @@ class ClaimReceiptIn(BaseModel):
     reference: str = ""
     unitSno: Optional[int] = None
     allowExcess: bool = False
+
+
+@api.post("/claims/book-coulson-receipts", dependencies=[Depends(oem_claim_desk_only)])
+async def book_claim_receipts_from_coulson():
+    """Book money already paid in Coulson. Credit Note Generated and Settled only."""
+    docs = await oem_claims.book_coulson_receipts(db)
+    for doc in docs:
+        await sheet_sync("claims", doc)
+    return {"ok": True, "booked": len(docs)}
 
 
 @api.post("/claims/receipt")
@@ -22804,7 +22814,9 @@ async def _coulson_sync_loop():
         # Claims ride the same 15-minute cadence but in their own try: a claim-side
         # failure must never stop the yard pull that Price Master and delivery depend on.
         try:
-            await oem_claims.sync_claims(db)
+            result = await oem_claims.sync_claims(db)
+            for doc in (result or {}).get("registerPatches") or []:
+                await sheet_sync("claims", doc)
         except Exception:
             logging.exception("Scheduled Coulson claim sync failed")
         await asyncio.sleep(15 * 60)
