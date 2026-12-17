@@ -36,7 +36,8 @@ export const COULSON_REGISTER = [
   "Cancelled",
 ];
 
-const GENERATED = ["Credit Note Generated", "Sales Invoice Generated", "Settled"];
+const PAID = ["Credit Note Generated", "Settled"];
+const AWAITING_SETTLE = ["Sales Invoice Generated", "Bill Posted in SAP"];
 
 export function registerStatus(status) {
   const text = String(status || "");
@@ -45,7 +46,15 @@ export function registerStatus(status) {
 }
 
 export function coulsonSettled(status) {
-  return GENERATED.includes(String(status || ""));
+  return PAID.includes(String(status || ""));
+}
+
+export function coulsonPaid(status) {
+  return coulsonSettled(status);
+}
+
+export function coulsonAwaitingSettle(status) {
+  return AWAITING_SETTLE.includes(String(status || ""));
 }
 
 export const WORK_PARTS = [
@@ -220,18 +229,25 @@ export function schemeFile(row) {
     return file;
   }
   const generated = registerStatus(match.oemStatus || currentStep(trail, currentClaim(row)).oemStatus || "");
-  if (coulsonSettled(generated)) {
-    if (due > 0.01) {
-      file.bucket = "collect";
-      file.status = generated;
-      file.next = "Record money";
-      file.tone = "success";
+  if (coulsonPaid(generated)) {
+    file.bucket = "paid";
+    file.status = generated;
+    file.next = "Open";
+    file.tone = "success";
+    return file;
+  }
+  if (coulsonAwaitingSettle(generated)) {
+    file.status = generated;
+    if (days > 15) {
+      file.bucket = "work";
+      file.job = "overdue";
+      file.next = "Chase Euler";
+      file.tone = "warning";
       return file;
     }
-    file.bucket = "paid";
-    file.status = "Paid";
-    file.next = "Open";
-    file.tone = "neutral";
+    file.bucket = "waiting";
+    file.next = "Wait";
+    file.tone = "info";
     return file;
   }
   if (state === "cancelled" || row.claimStatus === "Cancelled" || match.oemStatus === "Cancelled") {
@@ -267,7 +283,7 @@ export function schemeFile(row) {
     return file;
   }
   const coulsonStatus = registerStatus(match.oemStatus || currentStep(trail, currentClaim(row)).oemStatus || "");
-  if (state === "accepted" || coulsonSettled(coulsonStatus) || row.claimStatus === "Approved" || row.claimStatus === "Partial") {
+  if (state === "accepted" || row.claimStatus === "Approved" || row.claimStatus === "Partial") {
     if (due > 0.01) {
       file.bucket = "collect";
       file.status = "Euler approved";

@@ -963,8 +963,8 @@ async def test_invoice_only_claim_picks_up_a_later_chassis_and_the_query(client,
 
 @pytest.mark.asyncio
 async def test_claim_sync_never_writes_money_into_the_scheme_claim_register(client, wired):
-    """Coulson amounts must never land on db.claims. Filing status/dates/reference
-    may follow Euler; eligibleClaim / claimAmount / receivedAmount must not."""
+    """An unpaid Coulson note must not change register money. Credit Note Generated
+    and Settled are the paid statuses, and this fixture is still at RM Approval."""
     await _delivered_lead(client)
     before = await server.db.claims.count_documents({})
     money = {}
@@ -982,6 +982,79 @@ async def test_claim_sync_never_writes_money_into_the_scheme_claim_register(clie
         after[d.get("claimId")] = (d.get("eligibleClaim"), d.get("claimAmount"),
                                    d.get("receivedAmount"))
     assert after == money
+
+
+def test_coulson_paid_amount_is_credit_note_or_settled_only():
+    match = {
+        "oemStatus": "Credit Note Generated",
+        "currentClaimNumber": "AF-CN",
+        "trail": [{"claimNumber": "AF-CN", "oemStatus": "Credit Note Generated", "amount": 4000}],
+    }
+    assert oem_claims.coulson_paid_amount(match, 10000) == 4000
+    match["oemStatus"] = "Settled"
+    match["trail"][0]["oemStatus"] = "Settled"
+    assert oem_claims.coulson_paid_amount(match, 10000) == 4000
+    match["oemStatus"] = "Bill Posted in SAP"
+    match["trail"][0]["oemStatus"] = "Bill Posted in SAP"
+    assert oem_claims.coulson_paid_amount(match, 10000) == 0
+    match["oemStatus"] = "Sales Invoice Generated"
+    match["trail"][0]["oemStatus"] = "Sales Invoice Generated"
+    assert oem_claims.coulson_paid_amount(match, 10000) == 0
+    match = {
+        "oemStatus": "Credit Note Generated",
+        "currentClaimNumber": "AF-CN",
+        "matchedAmount": 15000,
+        "trail": [{"claimNumber": "AF-CN", "oemStatus": "Credit Note Generated", "amount": 4000}],
+    }
+    assert oem_claims.coulson_paid_amount(match, 10000) == 10000
+
+
+@pytest.mark.asyncio
+async def test_credit_note_generated_books_the_receipt(client, monkeypatch):
+    lead_id = await _delivered_lead(client, chassis="MD9CN26G900888", invoice="AF-999-I26279888")
+    await _register_row(lead_id, "referralBonus", 5000.0, chassis="MD9CN26G900888", invoice="AF-999-I26279888")
+    monkeypatch.setattr(coulson_client, "login", lambda u, p: "tok")
+    monkeypatch.setattr(
+        coulson_client, "fetch_debit_notes",
+        lambda t, status="", limit=100, max_rows=5000: (
+            [list_row("cn1", "AF-999-CLCN01", status="Credit Note Generated", approved=5000.0, settlement="Credit Note")], 1))
+    monkeypatch.setattr(coulson_client, "fetch_claim_status_counts", lambda t, s="": {"Credit Note Generated": 1})
+    monkeypatch.setattr(
+        coulson_client, "fetch_claim_journey",
+        lambda t, n: journey(n, "AF-999-CLCN01", chassis="MD9CN26G900888", invoice="AF-999-I26279888"))
+    await server.db["system"].update_one(
+        {"_id": "coulson"}, {"$set": {"username": "tester", "password": "pw"}}, upsert=True)
+    await client.post("/api/integrations/coulson/sync-claims")
+    row = await server.db.claims.find_one({"leadId": lead_id, "componentKey": "referralBonus"})
+    assert row["receivedAmount"] == 5000.0
+    assert row["claimStatus"] == "Received"
+    assert row["eligibleClaim"] == 5000.0
+    again = await client.post("/api/claims/book-coulson-receipts")
+    assert again.status_code == 200, again.text
+    assert again.json()["booked"] == 0
+    row = await server.db.claims.find_one({"leadId": lead_id, "componentKey": "referralBonus"})
+    assert row["receivedAmount"] == 5000.0
+
+
+@pytest.mark.asyncio
+async def test_bill_posted_in_sap_does_not_book_a_receipt(client, monkeypatch):
+    lead_id = await _delivered_lead(client, chassis="MD9SAP26G900999", invoice="AF-999-I26279999")
+    await _register_row(lead_id, "referralBonus", 5000.0, chassis="MD9SAP26G900999", invoice="AF-999-I26279999")
+    monkeypatch.setattr(coulson_client, "login", lambda u, p: "tok")
+    monkeypatch.setattr(
+        coulson_client, "fetch_debit_notes",
+        lambda t, status="", limit=100, max_rows=5000: (
+            [list_row("sap1", "AF-999-CLSAP1", status="Bill Posted in SAP", approved=5000.0)], 1))
+    monkeypatch.setattr(coulson_client, "fetch_claim_status_counts", lambda t, s="": {"Bill Posted in SAP": 1})
+    monkeypatch.setattr(
+        coulson_client, "fetch_claim_journey",
+        lambda t, n: journey(n, "AF-999-CLSAP1", chassis="MD9SAP26G900999", invoice="AF-999-I26279999"))
+    await server.db["system"].update_one(
+        {"_id": "coulson"}, {"$set": {"username": "tester", "password": "pw"}}, upsert=True)
+    await client.post("/api/integrations/coulson/sync-claims")
+    row = await server.db.claims.find_one({"leadId": lead_id, "componentKey": "referralBonus"})
+    assert row["receivedAmount"] == 0
+    assert row["claimStatus"] != "Received"
 
 
 # ---------------------------------------------------------------- reporting

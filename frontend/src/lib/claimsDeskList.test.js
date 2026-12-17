@@ -154,6 +154,58 @@ test("a manual app claim with no Coulson number is not in Coulson", () => {
   expect(file.coulson || "Not filed in Coulson").toBe("Not filed in Coulson");
 });
 
+test("Credit Note Generated and Settled are paid, and Bill Posted in SAP is not", () => {
+  const paid = schemeFile({
+    ...approved,
+    claimId: "C-CN",
+    claimStatus: "Submitted",
+    oemMatch: {
+      state: "accepted",
+      oemStatus: "Credit Note Generated",
+      stageDays: 22,
+      stageSinceDate: "2026-11-20",
+      hasDocument: true,
+      currentClaimNumber: "AF-CN",
+      claimNumbers: ["AF-CN"],
+      trail: [{ claimNumber: "AF-CN", oemStatus: "Credit Note Generated", current: true, stageSinceDate: "2026-11-20" }],
+    },
+  });
+  expect(paid.bucket).toBe("paid");
+  expect(paid.next).toBe("Open");
+  expect(paid.status).toBe("Credit Note Generated");
+  const settled = schemeFile({
+    ...approved,
+    claimId: "C-SET",
+    oemMatch: {
+      state: "accepted",
+      oemStatus: "Settled",
+      hasDocument: true,
+      currentClaimNumber: "AF-SET",
+      claimNumbers: ["AF-SET"],
+      trail: [{ claimNumber: "AF-SET", oemStatus: "Settled", current: true }],
+    },
+  });
+  expect(settled.bucket).toBe("paid");
+  expect(settled.next).toBe("Open");
+  const sap = schemeFile({
+    ...approved,
+    claimId: "C-SAP",
+    claimStatus: "Submitted",
+    oemMatch: {
+      state: "filed",
+      oemStatus: "Bill Posted in SAP",
+      stageDays: 4,
+      hasDocument: true,
+      currentClaimNumber: "AF-SAP",
+      claimNumbers: ["AF-SAP"],
+      trail: [{ claimNumber: "AF-SAP", oemStatus: "Bill Posted in SAP", current: true }],
+    },
+  });
+  expect(sap.bucket).toBe("waiting");
+  expect(sap.next).toBe("Wait");
+  expect(sap.status).toBe("Bill Posted in SAP");
+});
+
 test("Credit Note Generated with money still due is not Needs work", () => {
   const row = {
     ...approved,
@@ -171,9 +223,9 @@ test("Credit Note Generated with money still due is not Needs work", () => {
     },
   };
   const file = schemeFile(row);
-  expect(file.bucket).toBe("collect");
-  expect(file.next).toBe("Record money");
-  expect(file.coulson || "Credit Note Generated").toBe("Credit Note Generated");
+  expect(file.bucket).toBe("paid");
+  expect(file.next).toBe("Open");
+  expect(file.status).toBe("Credit Note Generated");
 });
 
 test("Expansion Team counts as Dealer Development, and chassis trail keeps every Coulson claim", () => {

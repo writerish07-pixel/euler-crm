@@ -146,7 +146,7 @@ jest.mock("../lib/api", () => ({
     }
     return Promise.resolve([]);
   },
-  post: jest.fn(() => Promise.resolve({})),
+  post: jest.fn(() => Promise.resolve({ booked: 0 })),
   apiErrorMessage: (_e, fallback) => fallback,
 }));
 
@@ -176,7 +176,9 @@ test("two claim tabs cross-check mismatches and keep the chassis trail", async (
   expect(el.textContent).toContain("Not filed in Coulson");
   expect(el.textContent).toContain("Sakil");
   expect(el.textContent).toContain("Credit Note Generated");
-  expect(el.textContent).toContain("Record money");
+  expect(el.textContent).toContain("Credit note");
+  expect(el.textContent).toContain("Settled");
+  expect(el.querySelector("[data-testid='claims-next-C-CN']").textContent).toBe("Open");
   expect(el.querySelector("[data-testid='claims-missing-coulson']").textContent).toContain("1");
   expect(el.querySelector("[data-testid='claims-desk-switch']").textContent).toContain("Old claim screens");
 
