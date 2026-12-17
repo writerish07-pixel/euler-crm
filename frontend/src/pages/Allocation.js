@@ -5,7 +5,7 @@ import { get, post, put, apiErrorMessage, bulkStallMessage } from "../lib/api";
 import { postInChunks } from "../lib/bulk";
 import { fmtDate } from "../lib/format";
 import { useAuth } from "../context/AuthContext";
-import { PageHeader, Card, StatCard, Table, Badge, Button, Select, Input } from "../components/ui";
+import { PageHeader, Card, StatCard, Table, Badge, Button, Select, Input, ScrollBox, useRevealOnOpen } from "../components/ui";
 import CallLink from "../components/CallLink";
 
 const STATUS_FILTERS = [
@@ -36,6 +36,7 @@ export default function Allocation() {
   const [splitBusy, setSplitBusy] = useState(false);
   const [matchPick, setMatchPick] = useState({});
   const [matchBusy, setMatchBusy] = useState("");
+  useRevealOnOpen(filter === "unassigned" ? "" : filter, "alloc-leads");
 
   const load = useCallback(() => {
     return Promise.all([
@@ -264,7 +265,7 @@ export default function Allocation() {
           <p className="text-sm text-ink-faint">No executives on the staff / Settings list yet.</p>
         ) : (
           <>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3" data-testid="split-grid-scroll">
+            <ScrollBox className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3" testid="split-grid-scroll">
               {draft.map((row) => (
                 <label key={row.executive} className="flex items-center justify-between gap-3 rounded-lg ring-1 ring-inset ring-line px-3 py-2">
                   <span className="text-sm font-medium text-ink truncate">{row.executive}</span>
@@ -283,7 +284,7 @@ export default function Allocation() {
                   )}
                 </label>
               ))}
-            </div>
+            </ScrollBox>
             <p className={`text-xs mt-3 tabular ${splitOk ? "text-emerald-700" : "text-red-600"}`} data-testid="split-total">
               Total {splitTotal}%{splitOk ? "" : " — must be 100% to save"}
               {!canEditLeadSplit ? " · Owner / Sales GM can change this" : ""}
@@ -352,6 +353,7 @@ export default function Allocation() {
         </p>
       </Card>
 
+      <div data-testid="alloc-leads">
       <Table rows={rows} empty="No leads match this filter"
         columns={[
           { key: "pick", label: (
@@ -382,6 +384,7 @@ export default function Allocation() {
           { key: "createdDate", label: "Created", align: "right",
             render: (r) => <span className="text-xs">{fmtDate(r.createdDate)}</span> },
         ]} />
+      </div>
 
       <p className="text-xs text-ink-faint mt-3">
         Reallocating selected leads moves who works them from now on. It does not move history —

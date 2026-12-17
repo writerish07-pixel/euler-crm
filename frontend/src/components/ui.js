@@ -8,6 +8,32 @@ export const cx = (...a) => a.filter(Boolean).join(" ");
 /** Shared cap for registers, dashboards, and any other list “window”. */
 export const PANEL_MAX_H = "min(28rem, calc(100dvh - 14rem))";
 
+/** Cap a long list or an opened detail so the page itself stays put. */
+export function ScrollBox({ className, children, maxHeight = PANEL_MAX_H, testid, ...rest }) {
+  return (
+    <div
+      data-testid={testid || "scroll-box"}
+      className={cx("overflow-x-auto overflow-y-auto overscroll-contain", className)}
+      style={{ maxHeight: maxHeight === true ? PANEL_MAX_H : maxHeight }}
+      {...rest}
+    >
+      {children}
+    </div>
+  );
+}
+
+/** Bring the panel a clicked row opened into the current view. */
+export function useRevealOnOpen(key, testid) {
+  useEffect(() => {
+    if (!key || !testid || typeof document === "undefined") return undefined;
+    const node = document.querySelector(`[data-testid="${testid}"]`);
+    if (node && typeof node.scrollIntoView === "function") {
+      node.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+    return undefined;
+  }, [key, testid]);
+}
+
 /**
  * Render an overlay into <body> instead of leaving it inside the page tree.
  *
@@ -171,8 +197,10 @@ export function Badge({ children, tone, className, ...rest }) {
 
 // rowClassName is optional and tints a row from its own data — used where a row's
 // state matters more than any single cell (a claim nobody filed with the OEM).
-// Callers that don't pass it get exactly the old markup.
-export function Table({ columns, rows, onRowClick, empty = "No records", rowKey, rowClassName, maxHeight = false }) {
+// Tables stay a fixed box and scroll inside, so a long list does not push the
+// panel a clicked row opened down to the end of the page. Pass maxHeight={false}
+// only when a caller must grow with the page.
+export function Table({ columns, rows, onRowClick, empty = "No records", rowKey, rowClassName, maxHeight = true }) {
   const list = Array.isArray(rows) ? rows : [];
   const capped = maxHeight !== false && maxHeight != null && maxHeight !== "";
   return (
@@ -221,7 +249,7 @@ export function Table({ columns, rows, onRowClick, empty = "No records", rowKey,
   );
 }
 
-export function Drawer({ open, onClose, title, subtitle, children, width = "max-w-2xl", footer }) {
+export function Drawer({ open, onClose, title, subtitle, children, width = "max-w-2xl", footer, scroll = true }) {
   useBodyScrollLock(!!open);
   useEscapeToClose(!!open, onClose);
   if (!open) return null;
@@ -241,7 +269,10 @@ export function Drawer({ open, onClose, title, subtitle, children, width = "max-
               <X size={18} />
             </button>
           </div>
-          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 sm:px-6 py-5">{children}</div>
+          <div className={cx(
+            "flex-1 min-h-0 px-4 sm:px-6 py-5",
+            scroll ? "overflow-y-auto overscroll-contain" : "overflow-hidden flex flex-col",
+          )}>{children}</div>
           {footer && <div className="border-t border-line px-4 sm:px-6 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] bg-zinc-50/60 shrink-0 overflow-x-auto">{footer}</div>}
         </div>
       </div>

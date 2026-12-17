@@ -7,7 +7,7 @@ import {
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from "recharts";
 import { loadBoard } from "../lib/loadBoard";
 import { inr, compactInr, num, ytdCount, ytdMoney, fmtTime } from "../lib/format";
-import { Card, PageHeader, StatCard, Table, Badge, Button } from "../components/ui";
+import { Card, PageHeader, StatCard, Table, Badge, Button, ScrollBox } from "../components/ui";
 import ReportActions from "../components/ReportActions";
 import ErrorBoundary from "../components/ErrorBoundary";
 import OwnerPriceEditor from "../components/OwnerPriceEditor";
@@ -69,7 +69,8 @@ export default function Dashboard() {
           <p className="text-[12px] text-ink-soft mt-1">
             These chassis need a variant confirmed. Nothing was guessed from another vehicle.
           </p>
-          <ul className="mt-2 space-y-1 text-sm">
+          <ScrollBox className="mt-2" testid="variant-confirm-scroll">
+          <ul className="space-y-1 text-sm">
             {(d.variantConfirms || []).map((row) => (
               <li key={`${row.leadId}-${row.unitSno}-${row.chassis}`} data-testid={`variant-confirm-${row.leadId}-${row.unitSno}`}>
                 <span className="font-mono">{row.leadId}</span>
@@ -80,6 +81,7 @@ export default function Dashboard() {
               </li>
             ))}
           </ul>
+          </ScrollBox>
           <Link to="/oem-billing" className="inline-block mt-2 text-xs font-semibold text-cobalt">Open OEM Billing</Link>
         </Card>
       )}

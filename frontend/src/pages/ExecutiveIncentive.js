@@ -3,7 +3,7 @@ import { Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { get, put, apiErrorMessage } from "../lib/api";
 import { inr } from "../lib/format";
-import { PageHeader, Card, Table, Button, Field, Input, Select, Badge } from "../components/ui";
+import { PageHeader, Card, Table, Button, Field, Input, Select, Badge, useRevealOnOpen } from "../components/ui";
 
 function emptyLevel() {
   return { fromUnits: "", toUnits: "", amount: "" };
@@ -23,6 +23,7 @@ export default function ExecutiveIncentive() {
   const [executives, setExecutives] = useState([]);
   const [minUnits, setMinUnits] = useState(0);
   const [levels, setLevels] = useState([emptyLevel()]);
+  useRevealOnOpen(executive, "exec-inc-editor");
   const [source, setSource] = useState("none");
   const [board, setBoard] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -103,7 +104,7 @@ export default function ExecutiveIncentive() {
         actions={<Button data-testid="save-exec-incentive" onClick={save} disabled={busy || !executive}>{busy ? "Saving…" : "Save"}</Button>}
       />
 
-      <Card className="p-5 mb-6 max-w-xl">
+      <Card className="p-5 mb-6 max-w-xl" data-testid="exec-inc-editor">
         <Field label="Executive">
           <Select
             data-testid="exec-inc-person"

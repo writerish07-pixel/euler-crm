@@ -181,7 +181,7 @@ export default function InsuranceMisUpload({ onClose, onDone }) {
               <button type="button" className="text-ink-faint" onClick={() => toggleAll(false)}>Clear</button>
             </div>
           </div>
-          <div className="overflow-x-auto border border-line rounded-lg">
+          <div className="overflow-auto overscroll-contain border border-line rounded-lg" style={{ maxHeight: "min(28rem, calc(100dvh - 14rem))" }}>
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="bg-zinc-50 text-[11px] uppercase tracking-wide text-ink-faint">
