@@ -1034,6 +1034,36 @@ async def test_credit_note_generated_books_the_receipt(client, monkeypatch):
     assert again.json()["booked"] == 0
     row = await server.db.claims.find_one({"leadId": lead_id, "componentKey": "referralBonus"})
     assert row["receivedAmount"] == 5000.0
+    assert row.get("coulsonAmount") == 5000.0
+    assert row.get("amountMismatch") is not True
+
+
+@pytest.mark.asyncio
+async def test_coulson_amount_mismatch_is_stored_without_changing_eligible(client, monkeypatch):
+    lead_id = await _delivered_lead(client, chassis="MD9AMT26G900111", invoice="AF-999-I26279111")
+    await _register_row(lead_id, "referralBonus", 5000.0, chassis="MD9AMT26G900111", invoice="AF-999-I26279111")
+    monkeypatch.setattr(coulson_client, "login", lambda u, p: "tok")
+    monkeypatch.setattr(
+        coulson_client, "fetch_debit_notes",
+        lambda t, status="", limit=100, max_rows=5000: (
+            [list_row("amt1", "AF-999-CLAMT01", status="RM Approval Pending", approved=0.0)], 1))
+    monkeypatch.setattr(coulson_client, "fetch_claim_status_counts", lambda t, s="": {"RM Approval Pending": 1})
+    monkeypatch.setattr(
+        coulson_client, "fetch_claim_journey",
+        lambda t, n: journey(n, "AF-999-CLAMT01", chassis="MD9AMT26G900111", invoice="AF-999-I26279111", amount=3200))
+    await server.db["system"].update_one(
+        {"_id": "coulson"}, {"$set": {"username": "tester", "password": "pw"}}, upsert=True)
+    synced = await client.post("/api/integrations/coulson/sync-claims")
+    assert synced.status_code == 200, synced.text
+    row = await server.db.claims.find_one({"leadId": lead_id, "componentKey": "referralBonus"})
+    assert row["eligibleClaim"] == 5000.0
+    assert row["coulsonAmount"] == 3200.0
+    assert row["amountMismatch"] is True
+    listed = (await client.get("/api/claims")).json()
+    shown = next(r for r in listed if r.get("leadId") == lead_id and r.get("componentKey") == "referralBonus")
+    assert shown["coulsonAmount"] == 3200.0
+    assert shown["amountMismatch"] is True
+    assert shown["eligibleClaim"] == 5000.0
 
 
 @pytest.mark.asyncio

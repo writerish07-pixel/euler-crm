@@ -23,6 +23,8 @@ jest.mock("../lib/api", () => ({
           component: "Consumer Offer",
           componentKey: "consumerDiscount",
           eligibleClaim: 5000,
+          coulsonAmount: 4000,
+          amountMismatch: true,
           receivedAmount: 0,
           chassisNumber: "CHS1",
           invoiceNumber: "INV1",
@@ -172,13 +174,41 @@ test("two claim tabs cross-check mismatches and keep the chassis trail", async (
   expect(el.textContent).toContain("Coulson claims");
   expect(el.textContent).toContain("In this app, not in Coulson");
   expect(el.textContent).toContain("In Coulson, not matched in this app");
+  expect(el.textContent).toContain("Pending claims");
+  expect(el.textContent).toContain("Complete claims");
+  expect(el.textContent).toContain("Amount mismatch");
   expect(el.textContent).toContain("Ramesh");
   expect(el.textContent).toContain("Not filed in Coulson");
-  expect(el.textContent).toContain("Sakil");
-  expect(el.textContent).toContain("Credit Note Generated");
+  expect(el.textContent).not.toContain("Sakil");
   expect(el.textContent).toContain("Credit note");
   expect(el.textContent).toContain("Settled");
+
+  const complete = el.querySelector("[data-testid='claims-pile-complete']");
+  await act(async () => {
+    complete.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await act(async () => { await Promise.resolve(); });
+  expect(el.textContent).toContain("Sakil");
+  expect(el.textContent).toContain("Credit Note Generated");
   expect(el.querySelector("[data-testid='claims-next-C-CN']").textContent).toBe("Open");
+
+  const pending = el.querySelector("[data-testid='claims-pile-pending']");
+  await act(async () => {
+    pending.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await act(async () => { await Promise.resolve(); });
+  const mismatch = el.querySelector("[data-testid='claims-pile-mismatch']");
+  await act(async () => {
+    mismatch.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await act(async () => { await Promise.resolve(); });
+  expect(el.textContent).toContain("Ramesh");
+  expect(el.textContent).toContain("Amount differs");
+
+  await act(async () => {
+    pending.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await act(async () => { await Promise.resolve(); });
   expect(el.querySelector("[data-testid='claims-missing-coulson']").textContent).toContain("1");
   expect(el.querySelector("[data-testid='claims-desk-switch']").textContent).toContain("Old claim screens");
 

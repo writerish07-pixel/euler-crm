@@ -80,6 +80,34 @@ export default function Cancellations() {
           tone={d.moneyAtRisk > 0 ? "text-amber-600" : undefined} />
       </div>
 
+      <section className="mb-6" data-testid="oem-cancel-queue">
+        <h3 className="font-heading font-bold text-ink mb-1">Coulson invoice cancelled</h3>
+        <p className="text-xs text-ink-soft mb-3">
+          Coulson cancelled the invoice. Open the lead and cancel it here. Manual cancel stays for a lead that is only in this app.
+        </p>
+        <Table
+          rowKey="leadId"
+          rows={d.oemCancelled || []}
+          empty="No Coulson invoice cancellations waiting for action"
+          columns={[
+            { key: "customerName", label: "Customer",
+              render: (r) => (
+                <div>
+                  <div className="font-medium">{r.customerName}</div>
+                  <div className="text-xs text-ink-faint">{r.leadId}</div>
+                </div>
+              ) },
+            { key: "oemCancelChassis", label: "Chassis", mono: true, render: (r) => r.oemCancelChassis || r.chassisNumber || "—" },
+            { key: "oemCancelInvoice", label: "Cancelled invoice", mono: true, render: (r) => r.oemCancelInvoice || "—" },
+            { key: "oemCancelDate", label: "Cancelled", render: (r) => fmtDate(r.oemCancelDate) },
+            { key: "currentStatus", label: "Lead", render: (r) => r.currentStatus || "—" },
+            { key: "open", label: "", render: (r) => (
+              <a className="text-cobalt hover:underline" href={`/leads?open=${encodeURIComponent(r.leadId)}`}>Open lead</a>
+            ) },
+          ]}
+        />
+      </section>
+
       {d.withMoney > 0 && (
         <Card className="p-3 mb-6 bg-amber-50 border-amber-200" data-testid="cancel-money-note">
           <p className="text-sm text-amber-900">
