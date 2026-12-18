@@ -126,19 +126,35 @@ def lead_register_date(lead: dict, status_filter: str = "") -> str:
     Delivered / Close Won tabs use the retail date, Booked / Finance use the
     booking date, otherwise createdDate. lastUpdated covers imported rows that
     never got a createdDate so This month does not go blank.
+
+    The All status tab (and an empty filter) must use each row's currentStatus —
+    passing the literal "all" used to fall through to createdDate, so a December
+    delivery created in September vanished from This month while OEM Billing
+    (soldDate) still showed it.
     """
     row = lead or {}
-    st = (status_filter or row.get("currentStatus") or "").strip().lower()
+    filt = (status_filter or "").strip().lower()
+    if not filt or filt == "all":
+        st = (row.get("currentStatus") or "").strip().lower()
+    else:
+        st = filt
     if "deliver" in st or "close won" in st:
         return str(
             row.get("deliveryDate")
+            or row.get("soldDate")
             or row.get("closedDate")
             or row.get("createdDate")
             or row.get("lastUpdated")
             or ""
         )
     if "book" in st or "finance" in st:
-        return str(row.get("bookingDate") or row.get("createdDate") or row.get("lastUpdated") or "")
+        return str(
+            row.get("bookingDate")
+            or row.get("soldDate")
+            or row.get("createdDate")
+            or row.get("lastUpdated")
+            or ""
+        )
     return str(row.get("createdDate") or row.get("lastUpdated") or "")
 
 

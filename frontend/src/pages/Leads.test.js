@@ -7,6 +7,8 @@ import { MemoryRouter } from "react-router-dom";
 
 const mockAuth = { isField: false, isExecutive: false, isShowroomAdmin: false, canManageShowroom: false };
 const leadGets = [];
+const mockPeriodState = { month: "", year: "", params: {} };
+let mockLeadListMode = "default";
 
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -16,6 +18,16 @@ jest.mock("../lib/api", () => ({
     const path = String(url);
     if (path === "/leads" || path.indexOf("/leads") === 0) {
       leadGets.push({ url: path, params: params || {} });
+      if (mockLeadListMode === "period-miss") {
+        if (params && (params.month || params.year)) return Promise.resolve([]);
+        return Promise.resolve([{
+          leadId: "LD26000271",
+          customerName: "Kamal Sharma",
+          currentStatus: "Delivered",
+          deliveryDate: "2026-12-14",
+          bookingDate: "2026-12-14",
+        }]);
+      }
       const rows = [
         {
           leadId: "LD26001001", customerName: "Approved Singh", currentStatus: "Booked",
@@ -40,12 +52,14 @@ jest.mock("../lib/api", () => ({
 }));
 jest.mock("../components/ReportActions", () => () => <div />);
 jest.mock("../components/PeriodBar", () => () => <div />);
-jest.mock("../lib/period", () => {
-  const params = {};
-  return {
-    usePeriodState: () => ({ month: "", year: "", params, onChange: () => {} }),
-  };
-});
+jest.mock("../lib/period", () => ({
+  usePeriodState: () => ({
+    month: mockPeriodState.month,
+    year: mockPeriodState.year,
+    params: mockPeriodState.params,
+    onChange: () => {},
+  }),
+}));
 jest.mock("../components/CallLink", () => () => <span />);
 jest.mock("./LeadDrawer", () => () => null);
 jest.mock("./LeadImport", () => () => null);
@@ -75,6 +89,10 @@ async function renderLeads(followup = false, initialEntry = "/leads") {
 afterEach(() => {
   document.body.innerHTML = "";
   leadGets.length = 0;
+  mockLeadListMode = "default";
+  mockPeriodState.month = "";
+  mockPeriodState.year = "";
+  mockPeriodState.params = {};
   mockAuth.isShowroomAdmin = false;
   mockAuth.isExecutive = false;
   mockAuth.isField = false;
@@ -169,5 +187,29 @@ test("executive role hides the executive filter select", async () => {
   mockAuth.isExecutive = true;
   const { root } = await renderLeads();
   expect(document.querySelector('[data-testid="filter-executive"]')).toBeFalsy();
+  await act(async () => { root.unmount(); });
+});
+
+test("empty search on a month explains period mismatch, not status", async () => {
+  mockLeadListMode = "period-miss";
+  mockPeriodState.month = "2026-12";
+  mockPeriodState.params = { month: "2026-12" };
+  const { host, root } = await renderLeads();
+  const box = document.querySelector('[data-testid="lead-search"]');
+  expect(box).toBeTruthy();
+  await act(async () => {
+    const native = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+    native.set.call(box, "kamal shar");
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    box.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 350));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(host.textContent).toMatch(/outside this period/i);
+  expect(host.textContent).toMatch(/LD26000271/);
+  expect(host.textContent).not.toMatch(/is on this register as Delivered/);
   await act(async () => { root.unmount(); });
 });
