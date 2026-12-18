@@ -396,12 +396,16 @@ export function B2bGstinField({ leadId, gstin, canEdit, onSaved }) {
   );
 }
 
-export function extraSupportReady(amount, files, existingDocs = [], { copyFromSibling } = {}) {
+/** OEM Extra Support proof. Optional until Mark Delivered — pass required: true there. */
+export function extraSupportReady(amount, files, existingDocs = [], {
+  copyFromSibling, required = false,
+} = {}) {
   if (!(Number(amount) > 0)) return "";
+  if (!required) return "";
   if (copyFromSibling) return "";
   if (files && files.oem_extra_support) return "";
   if ((existingDocs || []).some((d) => d.kind === "oem_extra_support")) return "";
-  return "Attach the OEM Extra Support confirmation email from Siddharth Dubey (ASM) or Siddharth Sharma (RM)";
+  return "Attach the OEM Extra Support confirmation email from Siddharth Dubey (ASM) or Siddharth Sharma (RM) before Mark Delivered";
 }
 
 export function dealSheetReady(files, existingDocs = []) {
@@ -457,13 +461,11 @@ export function LocalOemExtraBlock({ files, setFiles, amount, existingDocs = [],
   const have = (existingDocs || []).find((d) => d.kind === "oem_extra_support");
   return (
     <div className="sm:col-span-2 space-y-2" data-testid="oem-extra-proof-block">
-      <div className="text-xs font-semibold text-ink">
-        {copyFromSibling ? "OEM Extra Support proof" : "OEM Extra Support proof *"}
-      </div>
+      <div className="text-xs font-semibold text-ink">OEM Extra Support proof (optional now)</div>
       <p className="text-[11px] text-ink-soft">
         {copyFromSibling
-          ? "The ASM / RM confirmation email copies from the first file. Attach a replacement only if this unit is different."
-          : "Email confirmation from Siddharth Dubey (ASM) or Siddharth Sharma (RM) is required when Extra Support is filled."}
+          ? "The ASM / RM confirmation email copies from the first file. Attach a replacement only if this unit is different. Required before Mark Delivered."
+          : "Email from Siddharth Dubey (ASM) or Siddharth Sharma (RM). Optional for approval — required before Mark Delivered."}
       </p>
       {have && (
         <p className="text-[11px] text-emerald-700" data-testid="oem-extra-copy-hint">

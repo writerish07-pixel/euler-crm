@@ -700,3 +700,89 @@ async def test_showroom_admin_register_flags_exact_delivery_gaps(client, tl_clie
     dash = (await tl_client.get("/api/executive/dashboard")).json()
     assert dash["kpis"]["needsUpdate"] >= 1
     assert any(q["leadId"] == lid for q in dash.get("updateQueue") or [])
+
+
+def test_lead_oem_extra_received_prefers_pack_unit_sum():
+    assert server.lead_docs.lead_oem_extra_received({"oemExtraSupportReceived": 1000}) == 1000
+    assert server.lead_docs.lead_oem_extra_received({
+        "oemExtraSupportReceived": 1000,
+        "units": [
+            {"oemExtraSupportReceived": 3000},
+            {"oemExtraSupportReceived": 2000},
+        ],
+    }) == 5000
+    assert server.lead_docs.lead_oem_extra_received(
+        {"oemExtraSupportReceived": 9000}, extra_received=2500) == 2500
+
+
+@pytest.mark.asyncio
+async def test_missing_related_docs_extra_only_when_required(client):
+    """Extra-support proof stays optional unless require_extra=True."""
+    lid = "LD-EXTRA-OPT"
+    await server.db.leads.delete_many({"leadId": lid})
+    await server.db[server.lead_docs.COLLECTION].delete_many({"leadId": lid})
+    lead = {
+        "leadId": lid, "customerType": "Individual",
+        "oemExtraSupportReceived": 7000,
+    }
+    soft = await server.lead_docs.missing_related_docs(
+        server.db, lead=lead, require_kyc=False, require_extra=False)
+    assert soft == []
+    hard = await server.lead_docs.missing_related_docs(
+        server.db, lead=lead, require_kyc=False, require_extra=True)
+    assert hard == ["oem_extra_support"]
+    await server.db[server.lead_docs.COLLECTION].insert_one({
+        "leadId": lid, "kind": "oem_extra_support", "filename": "asm.pdf",
+    })
+    ok = await server.lead_docs.missing_related_docs(
+        server.db, lead=lead, require_kyc=False, require_extra=True)
+    assert ok == []
+
+
+@pytest.mark.asyncio
+async def test_mark_delivered_requires_oem_extra_proof_when_amount_set(client):
+    """Mark Delivered with OEM Extra > 0 fails without proof, then succeeds after upload."""
+    r = await client.post("/api/leads", json={
+        "customerName": "Extra At Delivery", "mobile": next_mobile(),
+        "interestedModel": "Turbo Max", "variant": "Maxx (PV)", "executive": "Amit"})
+    assert r.status_code == 200, r.text
+    lid = r.json()["leadId"]
+    pv = await client.get(f"/api/leads/{lid}/price-preview")
+    ps = (pv.json().get("priceStructure") if pv.status_code == 200 else None) or {
+        "exShowroom": 435000, "rto": 10000, "insuranceAmount": 10000}
+    await client.put(f"/api/leads/{lid}/price-structure", json=ps)
+    booked = await client.post(f"/api/leads/{lid}/convert-booking", json={
+        "bookingDate": "2026-08-09", "bookingAmount": 0,
+        "paymentMode": "Cash", "financeRequired": "No", "exchangeRequired": "No",
+    })
+    assert booked.status_code == 200, booked.text
+    await server.db.leads.update_one({"leadId": lid}, {"$set": {
+        "oemExtraSupportReceived": 7000,
+        "customerOutstanding": 0, "totalReceived": 500000, "customerPayable": 500000,
+    }})
+    await server.db.insurance_agents.update_one(
+        {"agentId": "IA-EXTRA-DEL"},
+        {"$set": {"agentId": "IA-EXTRA-DEL", "agentName": "Extra Del Agent", "status": "Active"}},
+        upsert=True)
+    body = {
+        "insurance": "Yes", "registration": "Yes", "invoice": "Yes", "rc": "Yes", "pdi": "Yes",
+        "delivered": "Yes", "deliveryDate": "2026-08-10",
+        "invoiceNumber": "INV-EXTRA-DEL", "chassisNumber": "CH-EXTRA-DEL",
+        "numberPlate": "RJ14EXTRADL", "insuranceAgentId": "IA-EXTRA-DEL", "insurerName": "TestIns",
+    }
+    denied = await client.put(f"/api/leads/{lid}/delivery", json=body)
+    assert denied.status_code == 422, denied.text
+    assert "OEM Extra Support" in denied.text or "oem_extra" in denied.text.lower()
+
+    # Saving delivery paperwork without Mark Delivered still skips the proof gate.
+    draft = await client.put(f"/api/leads/{lid}/delivery", json={
+        **body, "delivered": "No",
+    })
+    assert draft.status_code == 200, draft.text
+
+    up = await upload(client, f"/api/leads/{lid}/documents", "oem_extra_support", "asm-mail.png")
+    assert up.status_code == 200, up.text
+    ok = await client.put(f"/api/leads/{lid}/delivery", json=body)
+    assert ok.status_code == 200, ok.text
+    lead = await server.db.leads.find_one({"leadId": lid})
+    assert server._is_delivered(lead) is True

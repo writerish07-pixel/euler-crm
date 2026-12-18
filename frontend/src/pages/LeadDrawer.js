@@ -1606,7 +1606,9 @@ export function Overview({ lead, c, actions = {}, onSaved, documents = [], maste
                   leadId={lead.leadId}
                   kinds={["oem_extra_support"]}
                   canUploadKinds={canUploadKyc ? ["oem_extra_support"] : []}
-                  title={packUnits ? `OEM Extra Support proof · Unit ${u.sno || i + 1}` : "OEM Extra Support proof"}
+                  title={packUnits
+                    ? `OEM Extra Support proof · Unit ${u.sno || i + 1} (before Mark Delivered)`
+                    : "OEM Extra Support proof (before Mark Delivered)"}
                   documents={documents}
                   unitSno={packUnits ? (u.sno || i + 1) : undefined}
                   onChanged={onSaved}
@@ -2262,7 +2264,9 @@ export function SchemeTab({ lead, c, actions = {}, isOwner = false, masters, onS
             leadId={lead.leadId}
             kinds={["oem_extra_support"]}
             canUploadKinds={["oem_extra_support"]}
-            title={units ? `OEM Extra Support proof · Unit ${unitSno}` : "OEM Extra Support proof"}
+            title={units
+              ? `OEM Extra Support proof · Unit ${unitSno} (required before Mark Delivered)`
+              : "OEM Extra Support proof (required before Mark Delivered)"}
             documents={documents}
             unitSno={units ? unitSno : undefined}
             onChanged={onRefresh || onSaved}
@@ -3115,6 +3119,13 @@ export function DeliveryTab({ lead, actions = {}, isOwner = false, canEditCommer
       return toast.error(
         `Unit ${focusSno} still has ${inr(unitOutstanding)} outstanding. Clear it before marking delivered.`,
       );
+    }
+    if (form.delivered === "Yes") {
+      const packExtra = (lead.units || []).reduce(
+        (s, u) => s + (Number(u?.oemExtraSupportReceived) || 0), 0);
+      const oemExtra = packExtra > 0 ? packExtra : (Number(lead.oemExtraSupportReceived) || 0);
+      const extraErr = extraSupportReady(oemExtra, {}, documents, { required: true });
+      if (extraErr) return toast.error(extraErr);
     }
     try {
       await put(`/leads/${lead.leadId}/delivery`, {

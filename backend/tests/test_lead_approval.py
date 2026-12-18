@@ -480,7 +480,8 @@ async def test_approval_autofills_oem_extra_from_existing_claim(client):
 
 
 @pytest.mark.asyncio
-async def test_approval_oem_extra_without_proof_is_rejected(exec_client, client):
+async def test_approval_oem_extra_without_proof_is_allowed(exec_client, client):
+    """OEM Extra Support proof waits until Mark Delivered — Approve still goes through."""
     seeded = await seed_pending(_enquiry(
         "No Proof Extra", oemExtraSupportReceived=6000))
     rid = seeded["requestId"]
@@ -489,11 +490,13 @@ async def test_approval_oem_extra_without_proof_is_rejected(exec_client, client)
     row = next(x for x in listed if x["requestId"] == rid)
     assert row["oemExtraProofMissing"] is True
     ap = await client.post(f"/api/lead-requests/{rid}/approve")
-    assert ap.status_code == 422, ap.text
-    assert "Siddharth" in ap.json()["detail"]
-    assert await server.db.leads.count_documents({"customerName": "No Proof Extra"}) == 0
+    assert ap.status_code == 200, ap.text
+    lid = ap.json()["leadId"]
+    live = await server.db.leads.find_one({"leadId": lid})
+    assert live["customerName"] == "No Proof Extra"
+    assert server.ce.num(live.get("oemExtraSupportReceived")) == 6000
     req = await server.db.lead_requests.find_one({"requestId": rid})
-    assert req["status"] == "pending"
+    assert req["status"] == "approved"
 
 
 @pytest.mark.asyncio

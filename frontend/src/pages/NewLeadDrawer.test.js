@@ -75,7 +75,8 @@ jest.mock("../components/LeadDocuments", () => ({
   extraSupportReady: jest.fn((amount, _files, _docs, opts) => {
     if (opts && opts.copyFromSibling) return "";
     if (!(Number(amount) > 0)) return "";
-    return "Attach the OEM Extra Support confirmation email from Siddharth Dubey (ASM) or Siddharth Sharma (RM)";
+    if (!(opts && opts.required)) return "";
+    return "Attach the OEM Extra Support confirmation email from Siddharth Dubey (ASM) or Siddharth Sharma (RM) before Mark Delivered";
   }),
   dealSheetReady: jest.fn(() => ""),
   LocalDealSheetBlock: () => <div data-testid="deal-sheet-block" />,

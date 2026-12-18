@@ -7,13 +7,15 @@ import { extraSupportReady, kycReady, dealSheetReady, LocalDealSheetBlock, Local
 
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
-test("extra support proof is required only when amount is filled", () => {
+test("extra support proof is optional until Mark Delivered", () => {
   expect(extraSupportReady(0, {})).toBe("");
   expect(extraSupportReady("", {})).toBe("");
-  expect(extraSupportReady(7000, {})).toMatch(/Siddharth Dubey/);
-  expect(extraSupportReady(7000, { oem_extra_support: { name: "mail.png" } })).toBe("");
-  expect(extraSupportReady(7000, {}, [{ kind: "oem_extra_support" }])).toBe("");
-  expect(extraSupportReady(7000, {}, [], { copyFromSibling: true })).toBe("");
+  expect(extraSupportReady(7000, {})).toBe("");
+  expect(extraSupportReady(7000, {}, [], { required: true })).toMatch(/Siddharth Dubey/);
+  expect(extraSupportReady(7000, {}, [], { required: true })).toMatch(/Mark Delivered/);
+  expect(extraSupportReady(7000, { oem_extra_support: { name: "mail.png" } }, [], { required: true })).toBe("");
+  expect(extraSupportReady(7000, {}, [{ kind: "oem_extra_support" }], { required: true })).toBe("");
+  expect(extraSupportReady(7000, {}, [], { required: true, copyFromSibling: true })).toBe("");
 });
 
 test("kycReady still requires Aadhaar and PAN for individuals", () => {
