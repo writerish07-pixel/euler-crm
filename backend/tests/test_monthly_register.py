@@ -255,3 +255,46 @@ async def test_oem_finance_month_filter_does_not_leak(client, oem):
     assert d["period"]["kind"] == "month"
     for row in d["files"]:
         assert "mobile" not in row
+
+
+@pytest.mark.asyncio
+async def test_lead_register_this_month_all_status_uses_event_dates(client):
+    """status=all + month must use booking/delivery day, not createdDate.
+
+    Mirrors live Kamal (created Sep, delivered Dec) and Epic (created Oct,
+    rebooked Dec) missing from Lead Register This month while OEM Billing
+    still listed them.
+    """
+    await server.db.leads.insert_many([
+        {
+            "leadId": "LD26KAMALREG", "customerName": "Kamal Register",
+            "mobile": "9001018526", "executive": "Amit",
+            "interestedModel": TURBO[0], "variant": TURBO[1],
+            "createdDate": "2026-09-07", "bookingDate": "2026-12-14",
+            "deliveryDate": "2026-12-14", "deliveryStatus": "Delivered",
+            "currentStatus": "Delivered", "accountStatus": "Active",
+            "customerPayable": 795000, "customerOutstanding": 0,
+        },
+        {
+            "leadId": "LD26EPICREG", "customerName": "Epic Register",
+            "mobile": "7240440014", "executive": "Ganesh",
+            "interestedModel": TURBO[0], "variant": "Maxx (DV220)",
+            "createdDate": "2026-10-25", "bookingDate": "2026-12-18",
+            "soldDate": "2026-12-18", "currentStatus": "Booked",
+            "accountStatus": "Active", "cancelCount": 1,
+            "customerPayable": 845000, "customerOutstanding": 834000,
+        },
+    ])
+    # Default UI tab sends status=all (not an omitted status).
+    kamal = (await client.get("/api/leads", params={
+        "q": "Kamal Register", "status": "all", "month": "2026-12",
+    })).json()
+    epic = (await client.get("/api/leads", params={
+        "q": "Epic Register", "status": "all", "month": "2026-12",
+    })).json()
+    assert [r["leadId"] for r in kamal] == ["LD26KAMALREG"]
+    assert [r["leadId"] for r in epic] == ["LD26EPICREG"]
+    # Outside December they stay hidden.
+    assert (await client.get("/api/leads", params={
+        "q": "Kamal Register", "status": "all", "month": "2026-11",
+    })).json() == []

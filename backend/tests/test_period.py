@@ -67,6 +67,36 @@ def test_lead_register_date_uses_event_date_for_status_tabs():
     assert periodmod.lead_register_date(raw, "")[:7] == "2026-09"
 
 
+def test_lead_register_all_tab_uses_row_status_not_created_date():
+    """UI sends status=all. That must not pin every row to createdDate.
+
+    Live: Kamal Sharma LD26000271 created Sep, delivered 14 Dec — OEM Billing
+    This month showed him; Lead Register All + This month hid him.
+    """
+    delivered = {
+        "createdDate": "2026-09-07",
+        "bookingDate": "2026-12-14",
+        "deliveryDate": "2026-12-14",
+        "currentStatus": "Delivered",
+    }
+    booked = {
+        "createdDate": "2026-10-25",
+        "bookingDate": "2026-12-18",
+        "soldDate": "2026-12-18",
+        "currentStatus": "Booked",
+    }
+    assert periodmod.lead_register_date(delivered, "all")[:7] == "2026-12"
+    assert periodmod.lead_register_date(booked, "all")[:7] == "2026-12"
+    assert periodmod.lead_register_date(delivered, "ALL")[:7] == "2026-12"
+    # Delivered without deliveryDate still falls back to OEM sold day.
+    sold_only = {
+        "createdDate": "2026-01-01",
+        "soldDate": "2026-12-14",
+        "currentStatus": "Delivered",
+    }
+    assert periodmod.lead_register_date(sold_only, "all")[:7] == "2026-12"
+
+
 def test_year_months_are_twelve():
     months = periodmod.year_months("2026")
     assert months[0] == "2026-01"

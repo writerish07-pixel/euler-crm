@@ -71,6 +71,27 @@ export default function Leads({ followup = false }) {
               }
               const booked = /book|finance|deliver|close won/i.test(hit.currentStatus || "")
                 || hit.deliveryStatus === "Delivered" || hit.bookingDate;
+              const periodOn = Boolean(period.params.month || period.params.year);
+              const statusOn = Boolean(status && status !== "all");
+              const when = String(
+                hit.deliveryDate || hit.bookingDate || hit.soldDate || hit.createdDate || ""
+              ).slice(0, 10);
+              // Period mismatch is the usual reason a search finds a file on All
+              // but not on This month — do not blame the status tab.
+              if (booked && periodOn) {
+                setElsewhere(
+                  `${hit.leadId} is ${hit.currentStatus || "Booked"}`
+                  + (when ? ` (${when})` : "")
+                  + " but outside this period. Try All or another month.",
+                );
+                return;
+              }
+              if (booked && statusOn) {
+                setElsewhere(
+                  `${hit.leadId} is on this register as ${hit.currentStatus || "Booked"}.`,
+                );
+                return;
+              }
               setElsewhere(booked
                 ? `${hit.leadId} is on this register as ${hit.currentStatus || "Booked"}.`
                 : `${hit.leadId} is on Follow-up Lead Register as ${hit.currentStatus || "New"}.`);
