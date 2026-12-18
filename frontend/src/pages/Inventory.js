@@ -1,11 +1,30 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { RefreshCcw, MapPin } from "lucide-react";
 import { toast } from "sonner";
-import { get, post, apiErrorMessage } from "../lib/api";
+import { get, post, put, apiErrorMessage } from "../lib/api";
 import { inr, fmtDate, oemStampSummary } from "../lib/format";
-import { PageHeader, Table, Badge, Select, Button, Card } from "../components/ui";
+import { PageHeader, Table, Badge, Select, Button, Card, Input } from "../components/ui";
 import ReportActions from "../components/ReportActions";
 import { useAuth } from "../context/AuthContext";
+
+function CostBasisBadge({ row }) {
+  const basis = String(row?.priceBasis || "").toLowerCase();
+  if (basis === "old") {
+    return (
+      <Badge tone="bg-amber-50 text-amber-800 ring-amber-600/20" data-testid={`cost-basis-${row.chassis}`}>
+        Old · {inr(row.costEx)}
+      </Badge>
+    );
+  }
+  if (basis === "new") {
+    return (
+      <Badge tone="bg-sky-50 text-sky-800 ring-sky-600/20" data-testid={`cost-basis-${row.chassis}`}>
+        New · {inr(row.costEx)}
+      </Badge>
+    );
+  }
+  return <span className="text-ink-faint text-xs">—</span>;
+}
 
 function mapsUrl(lat, lng) {
   const a = Number(lat);
@@ -41,12 +60,31 @@ export default function Inventory() {
   const [model, setModel] = useState("");
   const [receivedMonth, setReceivedMonth] = useState("");
   const [busy, setBusy] = useState(false);
+  const [costCfg, setCostCfg] = useState(null);
+  const [quotaInput, setQuotaInput] = useState("");
+  const [oldExInput, setOldExInput] = useState("");
+  const [newExInput, setNewExInput] = useState("");
+  const [rateModel, setRateModel] = useState("Turbo Max");
+  const [rateVariant, setRateVariant] = useState("");
   const canConfirm = isOwner || isShowroomAdmin;
 
   const load = useCallback(() => {
     const q = model ? { model } : undefined;
     const receivedQ = receivedMonth ? { month: receivedMonth } : undefined;
     return Promise.all([
+      ...(isOwner ? [
+        get("/chassis-cost").then((cfg) => {
+          setCostCfg(cfg);
+          setQuotaInput(String(cfg?.oldRateUnitsLeft ?? ""));
+          const r0 = (cfg?.rates || [])[0];
+          if (r0) {
+            setRateModel(r0.model || "Turbo Max");
+            setRateVariant(r0.variant || "");
+            setOldExInput(r0.oldEx != null ? String(r0.oldEx) : "");
+            setNewExInput(r0.newEx != null ? String(r0.newEx) : "");
+          }
+        }).catch(() => setCostCfg(null)),
+      ] : []),
       get("/inventory", q).then((list) => {
         const next = Array.isArray(list) ? list : [];
         setRows(next);
@@ -79,7 +117,7 @@ export default function Inventory() {
       get("/inventory/check").then(setCheck).catch(() => {}),
       get("/integrations/coulson").then(setStatus).catch(() => {}),
     ]);
-  }, [model, receivedMonth, canSeeChassisLedger]);
+  }, [model, receivedMonth, canSeeChassisLedger, isOwner]);
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
     if (!canSeeChassisLedger && (tab === "sold" || tab === "received")) setTab("yard");
@@ -201,6 +239,72 @@ export default function Inventory() {
         <Card className="p-3 mb-4 bg-red-50 border-red-200 text-sm text-red-800">{status.lastError}</Card>
       )}
 
+      {isOwner && (
+        <Card className="p-4 mb-4 space-y-3" data-testid="chassis-cost-panel">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold text-ink">OEM cost lock (old vs new)</div>
+              <p className="text-xs text-ink-soft mt-0.5">
+                Per-chassis stamp for mix stock. Cx Demand and deals stay unchanged — dealer earnings pick up the buy-side advantage.
+              </p>
+            </div>
+            <Badge tone={costCfg?.active ? "bg-emerald-50 text-emerald-700 ring-emerald-600/20" : "bg-zinc-100 text-zinc-600 ring-zinc-400/20"}>
+              {costCfg?.active ? `Active · ${costCfg.oldRateUnitsLeft ?? 0} old-rate left` : "Not active"}
+            </Badge>
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+            <label className="text-xs text-ink-soft">Model
+              <Input data-testid="cost-rate-model" value={rateModel} onChange={(e) => setRateModel(e.target.value)} className="mt-1" />
+            </label>
+            <label className="text-xs text-ink-soft">Variant
+              <Input data-testid="cost-rate-variant" value={rateVariant} onChange={(e) => setRateVariant(e.target.value)} className="mt-1" placeholder="optional" />
+            </label>
+            <label className="text-xs text-ink-soft">Old Ex
+              <Input data-testid="cost-old-ex" value={oldExInput} onChange={(e) => setOldExInput(e.target.value)} className="mt-1" />
+            </label>
+            <label className="text-xs text-ink-soft">New Ex
+              <Input data-testid="cost-new-ex" value={newExInput} onChange={(e) => setNewExInput(e.target.value)} className="mt-1" />
+            </label>
+          </div>
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="text-xs text-ink-soft">Old-rate units left (advance)
+              <Input data-testid="cost-quota" value={quotaInput} onChange={(e) => setQuotaInput(e.target.value)} className="mt-1 w-40" />
+            </label>
+            <Button data-testid="cost-save-cfg" disabled={busy} variant="secondary" onClick={async () => {
+              setBusy(true);
+              try {
+                const cfg = await put("/chassis-cost", {
+                  hikeDate: costCfg?.hikeDate || new Date().toISOString().slice(0, 10),
+                  oldRateUnitsLeft: Number(quotaInput) || 0,
+                  active: true,
+                  rates: [{
+                    model: rateModel || "Turbo Max",
+                    variant: rateVariant || "",
+                    oldEx: Number(oldExInput) || 0,
+                    newEx: Number(newExInput) || 0,
+                  }],
+                });
+                setCostCfg(cfg);
+                toast.success(`Saved · ${cfg.oldRateUnitsLeft} old-rate units left`);
+              } catch (e) {
+                toast.error(apiErrorMessage(e, "Could not save cost lock"));
+              } finally { setBusy(false); }
+            }}>Save rates &amp; quota</Button>
+            <Button data-testid="cost-bulk-old" disabled={busy} onClick={async () => {
+              setBusy(true);
+              try {
+                const r = await post("/chassis-cost/bulk-mark-old", {});
+                toast.success(`Marked ${r.stamped || 0} chassis old · earnings refreshed ${r.earningsRecomputed || 0}`);
+                setCostCfg(r.config || costCfg);
+                load();
+              } catch (e) {
+                toast.error(apiErrorMessage(e, "Bulk mark failed"));
+              } finally { setBusy(false); }
+            }}>Mark yard + transit + sold this month → old</Button>
+          </div>
+        </Card>
+      )}
+
       <Card className="p-3 mb-4" data-testid="inventory-check-banner">
         {check?.confirmed && check.date === (check.today || "")
           ? <p className="text-sm text-emerald-800">Yard confirmed today by {check.submittedBy || "Showroom Admin"} · {check.presentCount || 0} present · {check.missingCount || 0} missing · {check.damagedCount || 0} damaged.</p>
@@ -247,7 +351,8 @@ export default function Inventory() {
             { key: "chassis", label: "Chassis", mono: true, render: (r) => <span className="text-xs">{r.chassis}</span> },
             { key: "motorNumber", label: "Motor", mono: true, render: (r) => <span className="text-xs">{r.motorNumber || "—"}</span> },
             { key: "batteryNumber", label: "Battery", mono: true, render: (r) => <span className="text-xs">{r.batteryNumber || "—"}</span> },
-            { key: "exShowroom", label: "Ex-Showroom", align: "right", mono: true, render: (r) => inr(r.exShowroom) },
+            { key: "exShowroom", label: "List Ex", align: "right", mono: true, render: (r) => inr(r.exShowroom) },
+            { key: "priceBasis", label: "Cost lock", render: (r) => <CostBasisBadge row={r} /> },
             { key: "inventoryAgeing", label: "Age (days)", align: "right", mono: true },
             { key: "pdiDone", label: "PDI", render: (r) => <Badge tone={r.pdiDone ? "bg-emerald-50 text-emerald-700 ring-emerald-600/20" : "bg-zinc-100 text-zinc-500 ring-zinc-400/20"}>{r.pdiDone ? "Done" : "Pending"}</Badge> },
             { key: "readyForAllocation", label: "Ready", render: (r) => r.readyForAllocation ? "Yes" : "No" },
@@ -303,6 +408,7 @@ export default function Inventory() {
             { key: "emch", label: "EMCH", mono: true },
             { key: "registrationNumber", label: "Reg. no.", mono: true, render: (r) => <span className="text-xs">{r.registrationNumber || "—"}</span> },
             { key: "chassis", label: "Chassis", mono: true, render: (r) => <span className="text-xs">{r.chassis}</span> },
+            { key: "priceBasis", label: "Cost lock", render: (r) => <CostBasisBadge row={r} /> },
             { key: "destinationCity", label: "To", render: (r) => r.destinationCity || r.showroomCity || "—" },
             { key: "live", label: "Live location", render: (r) => {
               const has = r.hasLiveLocation || (r.liveLat != null && r.liveLng != null);
