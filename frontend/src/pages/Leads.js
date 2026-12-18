@@ -189,7 +189,10 @@ export default function Leads({ followup = false }) {
           </div>
         );
       }
-      return <div className="text-sm"><div>{r.interestedModel || "—"}</div><div className="text-xs text-ink-faint">{r.variant}</div></div>;
+      // Prefer OEM-billed SKU when chassis is sold so Lead Register matches OEM Billing.
+      const model = r.oemBilledModel || r.interestedModel || "—";
+      const variant = r.oemBilledVariant || r.variant || "";
+      return <div className="text-sm"><div>{model}</div><div className="text-xs text-ink-faint">{variant}</div></div>;
     } },
     { key: "executive", label: "Executive", render: (r) => (
       r.executive ? (
@@ -242,12 +245,20 @@ export default function Leads({ followup = false }) {
       { key: "customerPayable", label: "Payable", align: "right", mono: true, render: (r) => inr(r.customerPayable) },
       { key: "customerOutstanding", label: "Outstanding", align: "right", mono: true, render: (r) => <span className={r.customerOutstanding > 0 ? "text-red-600 font-semibold" : "text-emerald-600"}>{inr(r.customerOutstanding)}</span> },
       // Money held above Customer Payable, and what has already gone back.
-      { key: "excessReceived", label: "Excess / Refund", align: "right", mono: true, render: (r) => (
-        <div className="text-xs">
-          <div className={r.excessReceived > 0 ? "text-amber-700 font-semibold" : "text-ink-faint"}>{inr(r.excessReceived || 0)}</div>
-          {r.refundedAmount > 0 && <div className="text-ink-faint">refunded {inr(r.refundedAmount)}</div>}
-        </div>
-      )},
+      { key: "excessReceived", label: "Excess / Refund", align: "right", mono: true, render: (r) => {
+        // Live deals: customer cash refunds only (API fills customerRefundedAmount
+        // from Refund rows when the field is still missing post-deploy). Cancelled:
+        // Refund + DO reverse via refundedAmount.
+        const shownRefund = r.dealCancelled
+          ? Number(r.refundedAmount || 0)
+          : Number(r.customerRefundedAmount || 0);
+        return (
+          <div className="text-xs">
+            <div className={r.excessReceived > 0 ? "text-amber-700 font-semibold" : "text-ink-faint"}>{inr(r.excessReceived || 0)}</div>
+            {shownRefund > 0 && <div className="text-ink-faint">refunded {inr(shownRefund)}</div>}
+          </div>
+        );
+      }},
     ] : []),
     { key: "go", label: "", align: "right", render: (r) => (
       isExecutive && r.assignmentPending

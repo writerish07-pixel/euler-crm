@@ -67,12 +67,47 @@ def test_lead_register_date_uses_event_date_for_status_tabs():
     assert periodmod.lead_register_date(raw, "")[:7] == "2026-09"
 
 
-def test_lead_register_all_tab_uses_row_status_not_created_date():
-    """UI sends status=all. That must not pin every row to createdDate.
+def test_lead_register_date_all_uses_live_status_not_literal_all():
+    """Kamal bug: status=all + This month used createdDate and hid Delivered files."""
+    kamal = {
+        "createdDate": "2026-03-01",
+        "deliveryDate": "2026-11-20",
+        "soldDate": "2026-12-14",
+        "currentStatus": "Delivered",
+    }
+    # Explicit Delivered tab keeps delivery month first.
+    assert periodmod.lead_register_date(kamal, "Delivered")[:7] == "2026-11"
+    # All tab prefers OEM bill month so it matches OEM Billing This month.
+    assert periodmod.lead_register_date(kamal, "all")[:7] == "2026-12"
+    assert periodmod.lead_register_date(kamal, "")[:7] == "2026-12"
+    assert periodmod.lead_register_date(kamal, "ALL")[:7] == "2026-12"
 
-    Live: Kamal Sharma LD26000271 created Sep, delivered 14 Dec — OEM Billing
-    This month showed him; Lead Register All + This month hid him.
-    """
+
+def test_lead_register_date_all_booked_prefers_sold_date():
+    """Epic cancel/rebill: Booked file with Dec OEM bill must show in Dec All."""
+    epic = {
+        "createdDate": "2026-08-10",
+        "bookingDate": "2026-09-01",
+        "soldDate": "2026-12-18",
+        "currentStatus": "Booked",
+    }
+    assert periodmod.lead_register_date(epic, "all")[:7] == "2026-12"
+    assert periodmod.lead_register_date(epic, "Booked")[:7] == "2026-09"
+
+
+def test_lead_register_date_enquiry_ignores_stale_sold_date():
+    """Follow-up / New must not jump to an old OEM bill month after cancel."""
+    revived = {
+        "createdDate": "2026-12-01",
+        "soldDate": "2026-08-15",
+        "currentStatus": "New",
+    }
+    assert periodmod.lead_register_date(revived, "all")[:7] == "2026-12"
+    assert periodmod.lead_register_date(revived, "New")[:7] == "2026-12"
+
+
+def test_lead_register_all_tab_same_month_delivery_and_sold():
+    """When delivery and sold share the month, All still lands on that month."""
     delivered = {
         "createdDate": "2026-09-07",
         "bookingDate": "2026-12-14",
@@ -87,8 +122,6 @@ def test_lead_register_all_tab_uses_row_status_not_created_date():
     }
     assert periodmod.lead_register_date(delivered, "all")[:7] == "2026-12"
     assert periodmod.lead_register_date(booked, "all")[:7] == "2026-12"
-    assert periodmod.lead_register_date(delivered, "ALL")[:7] == "2026-12"
-    # Delivered without deliveryDate still falls back to OEM sold day.
     sold_only = {
         "createdDate": "2026-01-01",
         "soldDate": "2026-12-14",
