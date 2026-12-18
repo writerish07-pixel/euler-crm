@@ -501,25 +501,53 @@ async def sync_from_coulson(db, *, username=None, password=None, on_body_adopted
         if abs(old_ex - float(price or 0)) > 0.005:
             changed_ids.append(existing["priceId"])
 
+    oem_by_id = {m.get("id"): m for m in oem_models if m.get("id")}
     live_import = {
         "liveModelsAdded": 0, "liveModelsUpdated": 0, "unpricedModels": 0,
         "schemesAdded": 0, "schemesUpdated": 0, "schemesKept": 0,
         "oemReadsOk": 0, "oemReadsFailed": 0,
     }
+    # Always import SAP models the frozen catalog does not know (HiRange 2.0 /
+    # Max 300, …) into Price Master. Dealer-desk catalog + schemes need a JWT.
+    desk = {"catalog": [], "metadata": {}, "variants": [], "schemes": [],
+            "packages": [], "checks": []}
     if _is_coulson_session(token):
         try:
-            desk = await asyncio.to_thread(coulson_client.fetch_dealer_desk, token)
-            planned = oem_live.plan_live_import(oem_models, desk)
-            if planned.get("schemeQueries"):
+            desk = await asyncio.to_thread(coulson_client.fetch_dealer_desk, token) or desk
+        except Exception:
+            log.exception("OEM dealer desk read failed — importing SAP models alone")
+    try:
+        # Sold chassis that only appear as invoice text still need a Price Master
+        # row so Confirm variant can pick them after sync.
+        sold_stubs = []
+        for vehicle in sold_vehicles or []:
+            stub = oem_stub_from_vehicle(vehicle)
+            mid = (vehicle or {}).get("sap_vehicle_model_id") or (vehicle or {}).get("oemModelId")
+            oem_full = oem_by_id.get(mid) if mid else None
+            if oem_full:
+                stub = {**stub, **{k: oem_full.get(k) for k in (
+                    "showroom_price_non_delhi", "showroom_price_delhi",
+                    "ex_showroom_price", "base_price", "showroom_price",
+                    "invoice_amount", "chimera_type", "charger_type",
+                    "sap_product_id", "sap_product_name",
+                ) if oem_full.get(k) not in (None, "")}}
+            if stub.get("model"):
+                sold_stubs.append(stub)
+        planned = oem_live.plan_live_import(
+            list(oem_models or []) + sold_stubs, desk)
+        if _is_coulson_session(token) and planned.get("schemeQueries"):
+            try:
                 extra_schemes = await asyncio.to_thread(
                     coulson_client.fetch_scheme_amounts, token, planned["schemeQueries"])
-                planned["schemeItems"] = list(planned.get("schemeItems") or []) + list(extra_schemes or [])
-            live_import = await oem_live.apply_live_import(db, planned)
-        except Exception:
-            log.exception("OEM model catalog and scheme import failed")
+                planned["schemeItems"] = list(planned.get("schemeItems") or []) + list(
+                    extra_schemes or [])
+            except Exception:
+                log.exception("OEM scheme amount pull failed")
+        live_import = await oem_live.apply_live_import(db, planned)
+    except Exception:
+        log.exception("OEM model catalog and scheme import failed")
 
     inv_docs = []
-    oem_by_id = {m.get("id"): m for m in oem_models if m.get("id")}
     for v in vehicles:
         sku = None
         price = 0.0
@@ -606,6 +634,27 @@ async def sync_from_coulson(db, *, username=None, password=None, on_body_adopted
     if delink_error:
         leads_vehicle_ids["delinkError"] = delink_error
 
+    # After sold attach + live Price Master import, apply OEM labels that now
+    # exist in the app (HiRange 2.0 · Max 300, …) onto open Confirm-variant rows.
+    adopted_reviews = 0
+    try:
+        adopted = await oem_live.adopt_live_price_master_for_reviews(db)
+        adopted_reviews = int(adopted.get("adoptedReviews") or 0)
+        if on_variants_corrected and adopted.get("variantChanges"):
+            by_lead = {}
+            for change in adopted["variantChanges"]:
+                lid = change.get("leadId")
+                if not lid:
+                    continue
+                by_lead.setdefault(lid, []).append(change)
+            for lid, changes in by_lead.items():
+                try:
+                    await on_variants_corrected(lid, changes)
+                except Exception:
+                    log.exception("Reprice after live Price Master adopt failed for %s", lid)
+    except Exception:
+        log.exception("Live Price Master adopt for review leads failed")
+
     extra = {
         "inventoryCount": yard_count,
         "transitCount": transit_count,
@@ -628,6 +677,7 @@ async def sync_from_coulson(db, *, username=None, password=None, on_body_adopted
         "schemesKept": live_import.get("schemesKept") or 0,
         "oemReadsOk": live_import.get("oemReadsOk") or 0,
         "oemReadsFailed": live_import.get("oemReadsFailed") or 0,
+        "adoptedReviews": adopted_reviews,
         "pdiPendingCount": pdi_pending_count,
         "credentialSource": src,
         "changedPriceIds": list(dict.fromkeys(

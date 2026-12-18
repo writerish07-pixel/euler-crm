@@ -266,3 +266,39 @@ async def test_already_repriced_confirmed_lead_delivers_from_every_desk(client):
     done = await _lead(lid)
     assert server._is_delivered(done) is True
     assert ce.num(done.get("customerOutstanding")) <= 0.01
+
+
+@pytest.mark.asyncio
+async def test_confirm_variant_accepts_a_live_coulson_price_master_row(client):
+    """HiRange 2.0 · Max 300 is not in the frozen catalog — live Price Master is enough."""
+    await server.db.price_master.delete_many({"model": "HiRange 2.0"})
+    await server.db.price_master.insert_one({
+        "priceId": "PM-LIVE-HR-MAX",
+        "model": "HiRange 2.0",
+        "variant": "Max 300",
+        "bodyType": "Standard",
+        "oemSkuKey": "oem.hirange 2.0|max 300|standard||",
+        "oemModel": "HiRange 2.0",
+        "oemVariant": "Max 300",
+        "exShowroom": 425000,
+        "rto": 0, "insurance": 0,
+        "status": "active",
+        "priceSource": "oem",
+    })
+    lid = await _book(client, "9811200199", pay_full=False)
+    await server.db.leads.update_one({"leadId": lid}, {"$set": {
+        "oemSkuNeedsReview": True,
+        "oemSkuReviewReason": "OEM did not name one catalog variant for this chassis.",
+        "oemSkuRawModel": "HiRange 2.0",
+        "oemSkuRawVariant": "Max 300",
+        "oemSkuRawUpdatedLoadBody": "Standard",
+    }})
+    confirmed = await client.put(f"/api/leads/{lid}/confirm-variant", json={
+        "model": "HiRange 2.0", "variant": "Max 300",
+    })
+    assert confirmed.status_code == 200, confirmed.text
+    after = await _lead(lid)
+    assert after["interestedModel"] == "HiRange 2.0"
+    assert after["variant"] == "Max 300"
+    assert after.get("oemSkuNeedsReview") in (False, None, "")
+    assert after.get("oemSkuConfirmed") is True

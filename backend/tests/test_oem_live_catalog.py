@@ -166,3 +166,97 @@ async def test_a_real_session_imports_the_order_catalog(monkeypatch):
     assert result["schemesAdded"] == 1
     saved = await db.price_master.find_one({"model": "N1", "variant": "XR (PV) 3.3"})
     assert saved["exShowroom"] == 512000
+
+
+@pytest.mark.asyncio
+async def test_unpriced_hirange_max_is_still_added_to_price_master():
+    """OEM SKUs with no list price must still land in the app for Confirm variant."""
+    client = AsyncMongoMockClient()
+    db = client["oem_live_unpriced"]
+    planned = live.plan_live_import([{
+        "model": "HiRange 2.0", "variant": "Max 300", "load_body": "Standard",
+        "showroom_price_non_delhi": 0,
+    }], {"catalog": [], "metadata": {}, "schemes": []})
+    assert len(planned["rows"]) == 1
+    assert planned["rows"][0]["model"] == "HiRange 2.0"
+    result = await live.apply_live_import(db, planned, today="2026-12-18")
+    assert result["liveModelsAdded"] == 1
+    assert result["unpricedModels"] == 1
+    row = await db.price_master.find_one({"model": "HiRange 2.0", "variant": "Max 300"})
+    assert row is not None
+    assert float(row.get("exShowroom") or 0) == 0.0
+    assert str(row.get("oemSkuKey") or "").startswith("oem.")
+    assert "set the dealer list price" in str(row.get("remarks") or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_sap_models_import_without_a_dealer_desk_jwt(monkeypatch):
+    """Password login still adds unknown SAP models even when desk APIs need a JWT."""
+    db = AsyncMongoMockClient()["oem_live_sap_only"]
+
+    async def access(*_a, **_k):
+        return "password-token", "password"
+
+    monkeypatch.setattr(oem_sync, "_access_token", access)
+    monkeypatch.setattr(coulson_client, "fetch_sap_models", lambda _token: [{
+        "id": "hr-max-300",
+        "model": "HiRange 2.0", "variant": "Max 300", "load_body": "Standard",
+        "showroom_price_non_delhi": 425000,
+    }])
+    monkeypatch.setattr(coulson_client, "fetch_present_inventory", lambda _token, limit=200, **_k: [])
+    monkeypatch.setattr(coulson_client, "fetch_sold_inventory", lambda _token, limit=200, **_k: [])
+    monkeypatch.setattr(coulson_client, "fetch_transit_inventory", lambda _token, limit=200, **_k: [])
+    monkeypatch.setattr(coulson_client, "fetch_held_inventory", lambda _token, limit=200, **_k: [])
+    result = await oem_sync.sync_from_coulson(db)
+    assert result["ok"] is True
+    assert result["liveModelsAdded"] == 1
+    saved = await db.price_master.find_one({"model": "HiRange 2.0", "variant": "Max 300"})
+    assert saved["exShowroom"] == 425000
+
+
+@pytest.mark.asyncio
+async def test_live_price_master_adopts_an_open_confirm_variant_row():
+    client = AsyncMongoMockClient()
+    db = client["oem_live_adopt"]
+    await db.price_master.insert_one({
+        "priceId": "PM-HR-MAX",
+        "model": "HiRange 2.0",
+        "variant": "Max 300",
+        "bodyType": "Standard",
+        "oemSkuKey": "oem.hirange 2.0|max 300|standard||",
+        "oemModel": "HiRange 2.0",
+        "oemVariant": "Max 300",
+        "exShowroom": 425000,
+        "status": "active",
+        "priceSource": "oem",
+    })
+    await db.leads.insert_one({
+        "leadId": "LD-HR-MAX",
+        "interestedModel": "Neo HiRange",
+        "variant": "XR",
+        "oemSkuNeedsReview": True,
+        "oemSkuReviewReason": "OEM did not name one catalog variant for this chassis.",
+        "oemSkuRawModel": "HiRange 2.0",
+        "oemSkuRawVariant": "Max 300",
+        "oemSkuRawUpdatedLoadBody": "Standard",
+        "units": [{
+            "sno": 1,
+            "model": "Neo HiRange",
+            "variant": "XR",
+            "chassisNumber": "MD9HRMAX30001",
+            "oemSkuNeedsReview": True,
+            "oemSkuReviewReason": "OEM did not name one catalog variant for this chassis.",
+            "oemSkuRawModel": "HiRange 2.0",
+            "oemSkuRawVariant": "Max 300",
+            "oemSkuRawUpdatedLoadBody": "Standard",
+        }],
+    })
+    result = await live.adopt_live_price_master_for_reviews(db)
+    assert result["adoptedReviews"] >= 1
+    lead = await db.leads.find_one({"leadId": "LD-HR-MAX"})
+    assert lead["interestedModel"] == "HiRange 2.0"
+    assert lead["variant"] == "Max 300"
+    assert lead.get("oemSkuNeedsReview") is False
+    assert lead.get("oemSkuConfirmed") is True
+    assert lead["units"][0]["variant"] == "Max 300"
+    assert lead["units"][0].get("oemSkuNeedsReview") is False
