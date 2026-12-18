@@ -67,6 +67,44 @@ def test_lead_register_date_uses_event_date_for_status_tabs():
     assert periodmod.lead_register_date(raw, "")[:7] == "2026-09"
 
 
+def test_lead_register_date_all_uses_live_status_not_literal_all():
+    """Kamal bug: status=all + This month used createdDate and hid Delivered files."""
+    kamal = {
+        "createdDate": "2026-03-01",
+        "deliveryDate": "2026-11-20",
+        "soldDate": "2026-12-14",
+        "currentStatus": "Delivered",
+    }
+    # Explicit Delivered tab keeps delivery month first.
+    assert periodmod.lead_register_date(kamal, "Delivered")[:7] == "2026-11"
+    # All tab prefers OEM bill month so it matches OEM Billing This month.
+    assert periodmod.lead_register_date(kamal, "all")[:7] == "2026-12"
+    assert periodmod.lead_register_date(kamal, "")[:7] == "2026-12"
+
+
+def test_lead_register_date_all_booked_prefers_sold_date():
+    """Epic cancel/rebill: Booked file with Dec OEM bill must show in Dec All."""
+    epic = {
+        "createdDate": "2026-08-10",
+        "bookingDate": "2026-09-01",
+        "soldDate": "2026-12-18",
+        "currentStatus": "Booked",
+    }
+    assert periodmod.lead_register_date(epic, "all")[:7] == "2026-12"
+    assert periodmod.lead_register_date(epic, "Booked")[:7] == "2026-09"
+
+
+def test_lead_register_date_enquiry_ignores_stale_sold_date():
+    """Follow-up / New must not jump to an old OEM bill month after cancel."""
+    revived = {
+        "createdDate": "2026-12-01",
+        "soldDate": "2026-08-15",
+        "currentStatus": "New",
+    }
+    assert periodmod.lead_register_date(revived, "all")[:7] == "2026-12"
+    assert periodmod.lead_register_date(revived, "New")[:7] == "2026-12"
+
+
 def test_year_months_are_twelve():
     months = periodmod.year_months("2026")
     assert months[0] == "2026-01"

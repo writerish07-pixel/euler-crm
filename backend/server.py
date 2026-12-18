@@ -1779,6 +1779,14 @@ async def recompute_lead(lead_id):
         {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
     ]).to_list(1)
     refunded_amount = ce.round2(-refund_agg[0]["total"]) if refund_agg else 0.0
+    # Customer cash refunds only — DO reverse is not money returned to the
+    # customer. After cancel → reverse DO → rebook with a live DO again, the
+    # Lead Register must not keep showing the old reverse as "refunded".
+    cust_refund_agg = await db.payments.aggregate([
+        {"$match": {"leadId": lead_id, "entryType": "Refund"}},
+        {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
+    ]).to_list(1)
+    customer_refunded_amount = ce.round2(-cust_refund_agg[0]["total"]) if cust_refund_agg else 0.0
     # TL collects Cx Demand. Scheme overshoot vs GVC is dealer margin
     # (extraIncomeFromCustomer), not a cheaper customer price.
     customer_payable = _deal_price_payable(lead)
@@ -1894,6 +1902,7 @@ async def recompute_lead(lead_id):
         "outstandingAmount": customer_outstanding,
         "excessReceived": excess_received,
         "refundedAmount": refunded_amount,
+        "customerRefundedAmount": customer_refunded_amount,
         # OEM claimable = OEM COMPANY share (per Scheme Master), not the raw offer sum
         "companyOutstanding": shares["eligibleTotal"],
         "oemClaimCompanyShare": shares["eligibleTotal"],
@@ -5349,11 +5358,13 @@ async def list_leads(status: Optional[str] = None, q: Optional[str] = None,
         "interestedModel": 1, "variant": 1, "executive": 1,
         "currentStatus": 1, "accountStatus": 1,
         "customerPayable": 1, "customerOutstanding": 1,
-        "excessReceived": 1, "refundedAmount": 1,
+        "excessReceived": 1, "refundedAmount": 1, "customerRefundedAmount": 1,
         "vehicleCount": 1, "units": 1, "sameOrderMultiUnit": 1,
         "assignmentPending": 1, "dealApprovalPending": 1, "cancelCount": 1,
         "lastCancelReason": 1, "lastCancelDate": 1,
         "createdDate": 1, "bookingDate": 1, "deliveryDate": 1,
+        "soldDate": 1, "closedDate": 1, "lastUpdated": 1,
+        "oemBilledModel": 1, "oemBilledVariant": 1, "oemBilledBodyType": 1,
         "customerType": 1, "gstin": 1, "oemExtraSupportReceived": 1,
         "exShowroom": 1, "priceStructureSaved": 1, "bookingAmount": 1,
         "chassisNumber": 1, "invoiceNumber": 1, "dealCancelled": 1,

@@ -128,6 +128,9 @@ async def test_cancelled_do_can_be_reversed_then_customer_cash_refunded(client):
     lead = await server.db.leads.find_one({"leadId": lid})
     assert ce.num(lead.get("customerOutstanding")) == 0
     assert ce.num(lead.get("refundedAmount")) == do_amount
+    # DO reverse is not a customer cash refund — Lead Register must not show it as "refunded"
+    # on a live rebooked file (Epic cancel → reverse → rebill).
+    assert ce.num(lead.get("customerRefundedAmount") or 0) == 0.0
     fin = await server.db.finance.find_one({"fileNumber": file_number})
     assert ce.num(fin.get("sanctionedAmount")) == 0
 

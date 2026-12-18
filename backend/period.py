@@ -123,23 +123,44 @@ def in_period(raw, period: Period) -> bool:
 def lead_register_date(lead: dict, status_filter: str = "") -> str:
     """Date the Lead Register uses for month / year filters.
 
-    Delivered / Close Won tabs use the retail date, Booked / Finance use the
-    booking date, otherwise createdDate. lastUpdated covers imported rows that
-    never got a createdDate so This month does not go blank.
+    Status tab "All" (and blank) must use each lead's live currentStatus — the
+    literal filter value "all" is not a status and used to fall through to
+    createdDate, hiding Delivered / Booked files whose create month differs
+    from delivery / booking / OEM bill month (OEM Billing uses soldDate).
+
+    For the All tab, prefer soldDate so Lead Register This month lines up with
+    OEM Billing This month. Explicit Delivered / Booked tabs keep their event
+    date first, with soldDate as a fallback when the event date is missing.
     """
     row = lead or {}
-    st = (status_filter or row.get("currentStatus") or "").strip().lower()
+    filt = (status_filter or "").strip().lower()
+    if filt in ("", "all", "*"):
+        st = (row.get("currentStatus") or "").strip().lower()
+        prefer_sold = True
+    else:
+        st = filt
+        prefer_sold = False
+
+    sold = str(row.get("soldDate") or "").strip()
+    delivered = str(
+        row.get("deliveryDate")
+        or row.get("closedDate")
+        or ""
+    ).strip()
+    booked = str(row.get("bookingDate") or "").strip()
+    created = str(row.get("createdDate") or row.get("lastUpdated") or "").strip()
+
     if "deliver" in st or "close won" in st:
-        return str(
-            row.get("deliveryDate")
-            or row.get("closedDate")
-            or row.get("createdDate")
-            or row.get("lastUpdated")
-            or ""
-        )
+        if prefer_sold:
+            return sold or delivered or created
+        return delivered or sold or created
     if "book" in st or "finance" in st:
-        return str(row.get("bookingDate") or row.get("createdDate") or row.get("lastUpdated") or "")
-    return str(row.get("createdDate") or row.get("lastUpdated") or "")
+        if prefer_sold:
+            return sold or booked or created
+        return booked or sold or created
+    # New / Contacted / Follow-up / Lost — keep create/update month. Do not key
+    # enquiry tabs off a leftover OEM bill date after cancel / revive.
+    return created
 
 
 def as_dict(period: Period) -> dict:

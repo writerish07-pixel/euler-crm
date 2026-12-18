@@ -71,9 +71,18 @@ export default function Leads({ followup = false }) {
               }
               const booked = /book|finance|deliver|close won/i.test(hit.currentStatus || "")
                 || hit.deliveryStatus === "Delivered" || hit.bookingDate;
-              setElsewhere(booked
-                ? `${hit.leadId} is on this register as ${hit.currentStatus || "Booked"}.`
-                : `${hit.leadId} is on Follow-up Lead Register as ${hit.currentStatus || "New"}.`);
+              if (booked) {
+                const periodHint = (period.params?.month || period.params?.year)
+                  ? " Outside the selected month — try All, or the month of booking / delivery / OEM bill."
+                  : "";
+                setElsewhere(
+                  `${hit.leadId} is on this register as ${hit.currentStatus || "Booked"}.${periodHint}`,
+                );
+              } else {
+                setElsewhere(
+                  `${hit.leadId} is on Follow-up Lead Register as ${hit.currentStatus || "New"}.`,
+                );
+              }
             })
             .catch(() => { if (seq === loadSeq.current) setElsewhere(""); });
         } else {
@@ -168,7 +177,10 @@ export default function Leads({ followup = false }) {
           </div>
         );
       }
-      return <div className="text-sm"><div>{r.interestedModel || "—"}</div><div className="text-xs text-ink-faint">{r.variant}</div></div>;
+      // Prefer OEM-billed SKU when chassis is sold so Lead Register matches OEM Billing.
+      const model = r.oemBilledModel || r.interestedModel || "—";
+      const variant = r.oemBilledVariant || r.variant || "";
+      return <div className="text-sm"><div>{model}</div><div className="text-xs text-ink-faint">{variant}</div></div>;
     } },
     { key: "executive", label: "Executive", render: (r) => (
       r.executive ? (
@@ -221,12 +233,25 @@ export default function Leads({ followup = false }) {
       { key: "customerPayable", label: "Payable", align: "right", mono: true, render: (r) => inr(r.customerPayable) },
       { key: "customerOutstanding", label: "Outstanding", align: "right", mono: true, render: (r) => <span className={r.customerOutstanding > 0 ? "text-red-600 font-semibold" : "text-emerald-600"}>{inr(r.customerOutstanding)}</span> },
       // Money held above Customer Payable, and what has already gone back.
-      { key: "excessReceived", label: "Excess / Refund", align: "right", mono: true, render: (r) => (
-        <div className="text-xs">
-          <div className={r.excessReceived > 0 ? "text-amber-700 font-semibold" : "text-ink-faint"}>{inr(r.excessReceived || 0)}</div>
-          {r.refundedAmount > 0 && <div className="text-ink-faint">refunded {inr(r.refundedAmount)}</div>}
-        </div>
-      )},
+      { key: "excessReceived", label: "Excess / Refund", align: "right", mono: true, render: (r) => {
+        // Live deals: customer cash refunds only. Cancelled: Refund + DO reverse.
+        // Until recompute fills customerRefundedAmount, fall back carefully —
+        // cancel history usually means DoReverse inflated refundedAmount (Epic).
+        let shownRefund = 0;
+        if (r.dealCancelled) {
+          shownRefund = Number(r.refundedAmount || 0);
+        } else if (r.customerRefundedAmount != null) {
+          shownRefund = Number(r.customerRefundedAmount);
+        } else if (!Number(r.cancelCount || 0)) {
+          shownRefund = Number(r.refundedAmount || 0);
+        }
+        return (
+          <div className="text-xs">
+            <div className={r.excessReceived > 0 ? "text-amber-700 font-semibold" : "text-ink-faint"}>{inr(r.excessReceived || 0)}</div>
+            {shownRefund > 0 && <div className="text-ink-faint">refunded {inr(shownRefund)}</div>}
+          </div>
+        );
+      }},
     ] : []),
     { key: "go", label: "", align: "right", render: (r) => (
       isExecutive && r.assignmentPending
