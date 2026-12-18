@@ -71,18 +71,30 @@ export default function Leads({ followup = false }) {
               }
               const booked = /book|finance|deliver|close won/i.test(hit.currentStatus || "")
                 || hit.deliveryStatus === "Delivered" || hit.bookingDate;
-              if (booked) {
-                const periodHint = (period.params?.month || period.params?.year)
-                  ? " Outside the selected month — try All, or the month of booking / delivery / OEM bill."
-                  : "";
+              const periodOn = Boolean(period.params.month || period.params.year);
+              const statusOn = Boolean(status && status !== "all");
+              const when = String(
+                hit.deliveryDate || hit.bookingDate || hit.soldDate || hit.createdDate || ""
+              ).slice(0, 10);
+              // Period mismatch is the usual reason a search finds a file on All
+              // but not on This month — do not blame the status tab.
+              if (booked && periodOn) {
                 setElsewhere(
-                  `${hit.leadId} is on this register as ${hit.currentStatus || "Booked"}.${periodHint}`,
+                  `${hit.leadId} is ${hit.currentStatus || "Booked"}`
+                  + (when ? ` (${when})` : "")
+                  + " but outside this period. Try All or another month.",
                 );
-              } else {
-                setElsewhere(
-                  `${hit.leadId} is on Follow-up Lead Register as ${hit.currentStatus || "New"}.`,
-                );
+                return;
               }
+              if (booked && statusOn) {
+                setElsewhere(
+                  `${hit.leadId} is on this register as ${hit.currentStatus || "Booked"}.`,
+                );
+                return;
+              }
+              setElsewhere(booked
+                ? `${hit.leadId} is on this register as ${hit.currentStatus || "Booked"}.`
+                : `${hit.leadId} is on Follow-up Lead Register as ${hit.currentStatus || "New"}.`);
             })
             .catch(() => { if (seq === loadSeq.current) setElsewhere(""); });
         } else {
@@ -234,17 +246,12 @@ export default function Leads({ followup = false }) {
       { key: "customerOutstanding", label: "Outstanding", align: "right", mono: true, render: (r) => <span className={r.customerOutstanding > 0 ? "text-red-600 font-semibold" : "text-emerald-600"}>{inr(r.customerOutstanding)}</span> },
       // Money held above Customer Payable, and what has already gone back.
       { key: "excessReceived", label: "Excess / Refund", align: "right", mono: true, render: (r) => {
-        // Live deals: customer cash refunds only. Cancelled: Refund + DO reverse.
-        // Until recompute fills customerRefundedAmount, fall back carefully —
-        // cancel history usually means DoReverse inflated refundedAmount (Epic).
-        let shownRefund = 0;
-        if (r.dealCancelled) {
-          shownRefund = Number(r.refundedAmount || 0);
-        } else if (r.customerRefundedAmount != null) {
-          shownRefund = Number(r.customerRefundedAmount);
-        } else if (!Number(r.cancelCount || 0)) {
-          shownRefund = Number(r.refundedAmount || 0);
-        }
+        // Live deals: customer cash refunds only (API fills customerRefundedAmount
+        // from Refund rows when the field is still missing post-deploy). Cancelled:
+        // Refund + DO reverse via refundedAmount.
+        const shownRefund = r.dealCancelled
+          ? Number(r.refundedAmount || 0)
+          : Number(r.customerRefundedAmount || 0);
         return (
           <div className="text-xs">
             <div className={r.excessReceived > 0 ? "text-amber-700 font-semibold" : "text-ink-faint"}>{inr(r.excessReceived || 0)}</div>

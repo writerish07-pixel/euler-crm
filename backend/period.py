@@ -131,6 +131,7 @@ def lead_register_date(lead: dict, status_filter: str = "") -> str:
     For the All tab, prefer soldDate so Lead Register This month lines up with
     OEM Billing This month. Explicit Delivered / Booked tabs keep their event
     date first, with soldDate as a fallback when the event date is missing.
+    Enquiry statuses keep create/update month (ignore leftover soldDate).
     """
     row = lead or {}
     filt = (status_filter or "").strip().lower()

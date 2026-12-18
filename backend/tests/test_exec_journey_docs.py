@@ -129,13 +129,15 @@ async def test_executive_pays_only_after_booking(exec_client, client):
 
 
 @pytest.mark.asyncio
-async def test_scheme_save_needs_extra_support_proof(client):
+async def test_scheme_save_allows_extra_support_without_proof(client):
+    """OEM Extra Support proof waits until Mark Delivered (afe4afb / PR #344 stack).
+
+    Scheme save used to 422 without the proof doc; that gate moved to delivery.
+    See test_mark_delivered_requires_oem_extra_proof_when_amount_set.
+    """
     lid = await make_lead(client, "Extra proof scheme", executive="Amit")
-    blocked = await client.put(f"/api/leads/{lid}/scheme", json={
-        "benefitMode": "No Benefit", "oemExtraSupportReceived": 7000})
-    assert blocked.status_code == 422, blocked.text
-    assert "oem extra" in blocked.text.lower() or "related documents" in blocked.text.lower()
-    await attach_docs(client, lid, ("oem_extra_support",))
     ok = await client.put(f"/api/leads/{lid}/scheme", json={
         "benefitMode": "No Benefit", "oemExtraSupportReceived": 7000})
     assert ok.status_code == 200, ok.text
+    lead = await server.db.leads.find_one({"leadId": lid})
+    assert server.ce.num(lead.get("oemExtraSupportReceived")) == 7000

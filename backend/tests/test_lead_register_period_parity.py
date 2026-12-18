@@ -116,3 +116,37 @@ async def test_epic_booked_rebill_shows_in_this_month_all(client):
     assert hit.get("oemBilledVariant") == "Maxx (FB)"
     assert hit.get("customerRefundedAmount") == 0
     assert hit.get("refundedAmount") == 732000
+
+
+@pytest.mark.asyncio
+async def test_list_backfills_customer_refunded_without_do_reverse(client):
+    """Pre-deploy leads lack customerRefundedAmount — list must not treat DO reverse as cash."""
+    lid = "LD26009999"
+    await server.db.leads.insert_one({
+        "leadId": lid,
+        "customerName": "Refund Mix",
+        "mobile": "9000000999",
+        "accountStatus": "Active",
+        "currentStatus": "Booked",
+        "createdDate": "2026-12-01",
+        "bookingDate": "2026-12-01",
+        "soldDate": "2026-12-10",
+        "cancelCount": 1,
+        "dealCancelled": False,
+        "refundedAmount": 500000,
+        # deliberately omit customerRefundedAmount
+    })
+    await server.db.payments.insert_many([
+        {
+            "leadId": lid, "entryType": "DoReverse", "amount": -400000,
+            "date": "2026-12-05", "paymentMode": "Finance",
+        },
+        {
+            "leadId": lid, "entryType": "Refund", "amount": -100000,
+            "date": "2026-12-06", "paymentMode": "NEFT",
+        },
+    ])
+    r = await client.get("/api/leads", params={"status": "all", "month": "2026-12", "q": "Refund Mix"})
+    assert r.status_code == 200, r.text
+    hit = next(row for row in r.json() if row["leadId"] == lid)
+    assert hit.get("customerRefundedAmount") == 100000

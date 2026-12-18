@@ -80,6 +80,7 @@ def test_lead_register_date_all_uses_live_status_not_literal_all():
     # All tab prefers OEM bill month so it matches OEM Billing This month.
     assert periodmod.lead_register_date(kamal, "all")[:7] == "2026-12"
     assert periodmod.lead_register_date(kamal, "")[:7] == "2026-12"
+    assert periodmod.lead_register_date(kamal, "ALL")[:7] == "2026-12"
 
 
 def test_lead_register_date_all_booked_prefers_sold_date():
@@ -103,6 +104,30 @@ def test_lead_register_date_enquiry_ignores_stale_sold_date():
     }
     assert periodmod.lead_register_date(revived, "all")[:7] == "2026-12"
     assert periodmod.lead_register_date(revived, "New")[:7] == "2026-12"
+
+
+def test_lead_register_all_tab_same_month_delivery_and_sold():
+    """When delivery and sold share the month, All still lands on that month."""
+    delivered = {
+        "createdDate": "2026-09-07",
+        "bookingDate": "2026-12-14",
+        "deliveryDate": "2026-12-14",
+        "currentStatus": "Delivered",
+    }
+    booked = {
+        "createdDate": "2026-10-25",
+        "bookingDate": "2026-12-18",
+        "soldDate": "2026-12-18",
+        "currentStatus": "Booked",
+    }
+    assert periodmod.lead_register_date(delivered, "all")[:7] == "2026-12"
+    assert periodmod.lead_register_date(booked, "all")[:7] == "2026-12"
+    sold_only = {
+        "createdDate": "2026-01-01",
+        "soldDate": "2026-12-14",
+        "currentStatus": "Delivered",
+    }
+    assert periodmod.lead_register_date(sold_only, "all")[:7] == "2026-12"
 
 
 def test_year_months_are_twelve():

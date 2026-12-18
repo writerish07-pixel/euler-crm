@@ -5390,6 +5390,22 @@ async def list_leads(status: Optional[str] = None, q: Optional[str] = None,
     period = _parse_period(month, year)
     leads = _rows_in_period(
         leads, period, lambda l: periodmod.lead_register_date(l, status or ""))
+    # Pre-deploy rows may lack customerRefundedAmount until recompute. Fill from
+    # Refund ledger only so cancel→DO reverse history does not hide a real cash refund.
+    need_refund = [
+        l.get("leadId") for l in leads
+        if l.get("leadId") and "customerRefundedAmount" not in l
+    ]
+    if need_refund:
+        refund_by = {}
+        async for row in db.payments.aggregate([
+            {"$match": {"leadId": {"$in": need_refund}, "entryType": "Refund"}},
+            {"$group": {"_id": "$leadId", "total": {"$sum": "$amount"}}},
+        ]):
+            refund_by[row["_id"]] = ce.round2(-ce.num(row.get("total")))
+        for lead in leads:
+            if "customerRefundedAmount" not in lead:
+                lead["customerRefundedAmount"] = refund_by.get(lead.get("leadId"), 0.0)
     for lead in leads:
         units = lead.get("units") or []
         if units:
