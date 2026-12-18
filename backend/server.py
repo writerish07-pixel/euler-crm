@@ -14052,7 +14052,8 @@ class ConfirmOemVariantIn(BaseModel):
 async def confirm_oem_variant(lead_id: str, body: ConfirmOemVariantIn, act=Depends(actor)):
     """Owner confirms the catalog variant when OEM did not name exactly one.
 
-    Nothing is written until this call. The choice has to be a Price Master body.
+    Nothing is written until this call. The choice has to be a Price Master body
+    — frozen catalog SKUs or live OEM imports (HiRange 2.0 · Max 300, …).
     """
     role = str((act or {}).get("role") or "").strip().lower()
     if role != "owner" and not authmod.is_showroom_admin(act):
@@ -14060,11 +14061,23 @@ async def confirm_oem_variant(lead_id: str, body: ConfirmOemVariantIn, act=Depen
     model = str(body.model or "").strip()
     variant = str(body.variant or "").strip()
     sku = oem_cat.resolve_sku(model, variant)
-    if not sku:
-        raise HTTPException(422, "Pick a model and variant from Price Master.")
+    price_row = None
+    body_type = ""
+    oem_sku_key = ""
+    if sku:
+        model, variant = sku.crm_model, sku.crm_variant
+        body_type = sku.body_type
+        oem_sku_key = sku.key
+    else:
+        price_row = await _price_master_row(model, variant)
+        if not price_row:
+            raise HTTPException(422, "Pick a model and variant from Price Master.")
+        model = str(price_row.get("model") or model).strip()
+        variant = str(price_row.get("variant") or variant).strip()
+        body_type = str(price_row.get("bodyType") or "Standard").strip() or "Standard"
+        oem_sku_key = str(price_row.get("oemSkuKey") or "").strip()
     lead = await get_lead_or_404(lead_id)
     _require_mutable_lead(lead, "variant confirmation", act)
-    model, variant = sku.crm_model, sku.crm_variant
     units = [dict(u) for u in (lead.get("units") or []) if isinstance(u, dict)]
     idx = None
     if body.unitSno:
@@ -14086,8 +14099,9 @@ async def confirm_oem_variant(lead_id: str, body: ConfirmOemVariantIn, act=Depen
                 continue
             u["model"] = model
             u["variant"] = variant
-            u["bodyType"] = sku.body_type
-            u["oemSkuKey"] = sku.key
+            u["bodyType"] = body_type
+            if oem_sku_key:
+                u["oemSkuKey"] = oem_sku_key
             u["oemSkuNeedsReview"] = False
             u["oemSkuReviewReason"] = ""
             u["oemSkuConfirmed"] = True
@@ -14103,8 +14117,9 @@ async def confirm_oem_variant(lead_id: str, body: ConfirmOemVariantIn, act=Depen
         if not oem_sync.is_same_order_pack(lead) or idx in (0, None) or same_header:
             patch["interestedModel"] = model
             patch["variant"] = variant
-            patch["bodyType"] = sku.body_type
-            patch["oemSkuKey"] = sku.key
+            patch["bodyType"] = body_type
+            if oem_sku_key:
+                patch["oemSkuKey"] = oem_sku_key
             patch["oemSkuConfirmed"] = True
             patch["oemSkuNeedsReview"] = False
             patch["oemSkuReviewReason"] = ""

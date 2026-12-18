@@ -3,8 +3,9 @@
 The dealer order screen reads `sap-vehicle-models/catalog`. The scheme screen
 reads `dealer/scheme` and `dealer/scheme-package`. A model that is not in the
 frozen catalog is still a vehicle the showroom can order, so it gets a Price
-Master row when Euler sent a price. Scheme rupees are stored when Euler sent
-them. A hand-typed circular row is left as the owner saved it.
+Master row even when Euler sent no list price yet (Confirm variant and Price
+List need the SKU in the app). Scheme rupees are stored when Euler sent them.
+A hand-typed circular row is left as the owner saved it.
 """
 from __future__ import annotations
 
@@ -436,8 +437,148 @@ async def _next_scheme_id(db) -> str:
     return f"SCM-OEM-{number + 1:04d}"
 
 
+async def find_live_price_row(db, model, variant, load_body=""):
+    """Price Master row for an OEM raw model/variant the frozen catalog missed."""
+    model = _text(model)
+    variant = _text(variant)
+    if not model:
+        return None
+    label_model, label_variant = live_labels({
+        "model": model, "variant": variant, "load_body": load_body,
+    })
+    candidates = []
+    async for row in db.price_master.find({
+        "$or": [
+            {"model": {"$regex": f"^{re.escape(label_model)}$", "$options": "i"}},
+            {"oemModel": {"$regex": f"^{re.escape(model)}$", "$options": "i"}},
+        ],
+    }):
+        if str(row.get("status") or "active").lower() not in ("active", ""):
+            continue
+        row_variant = _text(row.get("variant"))
+        row_oem_variant = _text(row.get("oemVariant"))
+        if _norm(row_variant) == _norm(label_variant):
+            candidates.append(row)
+            continue
+        if variant and _norm(row_oem_variant) == _norm(variant):
+            candidates.append(row)
+            continue
+        if variant and _norm(row_variant) == _norm(variant):
+            candidates.append(row)
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+async def adopt_live_price_master_for_reviews(db) -> dict:
+    """Write live Price Master labels onto chassis still waiting for Confirm variant.
+
+    When Coulson sync just added the OEM model (HiRange 2.0 · Max 300, …) into
+    Price Master, the owner question is the same answer as that row — apply it
+    so the file is priced without a second guess from another vehicle.
+    """
+    adopted = 0
+    changes = []
+    async for lead in db.leads.find({
+        "$or": [
+            {"oemSkuNeedsReview": True},
+            {"units.oemSkuNeedsReview": True},
+        ],
+    }):
+        if not isinstance(lead, dict):
+            continue
+        lead_id = lead.get("leadId") or ""
+        if not lead_id:
+            continue
+        units = [dict(u) for u in (lead.get("units") or []) if isinstance(u, dict)]
+        units_changed = False
+        patch = {}
+
+        async def _match_target(target):
+            if not target or not target.get("oemSkuNeedsReview"):
+                return None
+            if target.get("oemSkuConfirmed") and _text(target.get("variant")):
+                return None
+            return await find_live_price_row(
+                db,
+                target.get("oemSkuRawModel"),
+                target.get("oemSkuRawVariant"),
+                target.get("oemSkuRawUpdatedLoadBody") or target.get("oemSkuRawLoadBody") or "",
+            )
+
+        header_row = await _match_target(lead)
+        if header_row:
+            old_model = lead.get("interestedModel") or ""
+            old_variant = lead.get("variant") or ""
+            model = _text(header_row.get("model"))
+            variant = _text(header_row.get("variant"))
+            body = _text(header_row.get("bodyType")) or "Standard"
+            key = _text(header_row.get("oemSkuKey"))
+            patch.update({
+                "interestedModel": model,
+                "variant": variant,
+                "bodyType": body,
+                "oemSkuNeedsReview": False,
+                "oemSkuReviewReason": "",
+                "oemSkuConfirmed": True,
+            })
+            if key:
+                patch["oemSkuKey"] = key
+            changes.append({
+                "leadId": lead_id,
+                "key": "header",
+                "oldModel": old_model, "oldVariant": old_variant,
+                "newModel": model, "newVariant": variant,
+            })
+            adopted += 1
+
+        for idx, unit in enumerate(units):
+            row = await _match_target(unit)
+            if not row:
+                continue
+            old_model = unit.get("model") or lead.get("interestedModel") or ""
+            old_variant = unit.get("variant") or lead.get("variant") or ""
+            model = _text(row.get("model"))
+            variant = _text(row.get("variant"))
+            body = _text(row.get("bodyType")) or "Standard"
+            key = _text(row.get("oemSkuKey"))
+            unit["model"] = model
+            unit["variant"] = variant
+            unit["bodyType"] = body
+            unit["oemSkuNeedsReview"] = False
+            unit["oemSkuReviewReason"] = ""
+            unit["oemSkuConfirmed"] = True
+            if key:
+                unit["oemSkuKey"] = key
+            units[idx] = unit
+            units_changed = True
+            chassis = _text(unit.get("chassisNumber")).upper()
+            changes.append({
+                "leadId": lead_id,
+                "key": chassis or f"sno:{unit.get('sno') or idx + 1}",
+                "oldModel": old_model, "oldVariant": old_variant,
+                "newModel": model, "newVariant": variant,
+            })
+            adopted += 1
+
+        if units_changed:
+            patch["units"] = units
+        if not patch:
+            continue
+        patch["lastUpdated"] = datetime.now(IST).isoformat(timespec="seconds")
+        await db.leads.update_one({"leadId": lead_id}, {"$set": patch})
+
+    return {"adoptedReviews": adopted, "variantChanges": changes}
+
+
 async def apply_live_import(db, planned, *, today="") -> dict:
-    """Insert new Price Master and Scheme Master rows. Do not replace a hand scheme."""
+    """Insert new Price Master and Scheme Master rows. Do not replace a hand scheme.
+
+    OEM SKUs the frozen catalog does not know (e.g. HiRange 2.0 · Max 300) are
+    still written into Price Master so Confirm variant and Price List can use
+    them. A missing OEM price is recorded as ₹0 with an owner note — the row
+    must exist in the app even before the dealer list price is typed.
+    """
     planned = planned or {}
     added = updated = unpriced = 0
     unpriced_names = []
@@ -457,7 +598,6 @@ async def apply_live_import(db, planned, *, today="") -> dict:
             unpriced += 1
             if len(unpriced_names) < 30:
                 unpriced_names.append({"model": model, "variant": variant})
-            continue
         rto_ins = ce.default_rto_insurance_for_model(model, variant) or (0, 0)
         patch = {
             "model": model,
@@ -466,13 +606,21 @@ async def apply_live_import(db, planned, *, today="") -> dict:
             "oemSkuKey": key,
             "oemModel": _text(row.get("model")),
             "oemVariant": _text(row.get("variant")),
-            "exShowroom": price,
             "priceSource": "oem",
             "status": "active",
             "oemSyncedAt": datetime.now(IST).isoformat(timespec="seconds"),
-            "remarks": "Added from the Euler order catalog",
+            "remarks": (
+                "Added from the Euler order catalog"
+                if price > 0
+                else "OEM listed this SKU — set the dealer list price"
+            ),
         }
+        if price > 0:
+            patch["exShowroom"] = price
         if existing and str(existing.get("oemSkuKey") or "").startswith("oem."):
+            # Keep a hand-typed dealer price when OEM sent no figure this sync.
+            if price <= 0:
+                patch.pop("exShowroom", None)
             await db.price_master.update_one({"priceId": existing["priceId"]}, {"$set": patch})
             updated += 1
             continue
@@ -482,6 +630,7 @@ async def apply_live_import(db, planned, *, today="") -> dict:
         price_id = await _next_price_id(db)
         await db.price_master.insert_one({
             "priceId": price_id,
+            "exShowroom": price if price > 0 else 0.0,
             "rto": rto_ins[0], "insurance": rto_ins[1],
             "accessories": 0, "handlingCharges": 0, "trc": 0, "fastag": 0,
             "extendedWarranty": 0, "otherCharges": 0,

@@ -1270,22 +1270,61 @@ export function OverviewUnits({
   );
 }
 
+function _foldEq(a, b) {
+  return String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+}
+
+function _pickOemHint(names, preferred) {
+  const want = String(preferred || "").trim();
+  if (!want || !names?.length) return "";
+  const exact = names.find((n) => _foldEq(n, want));
+  if (exact) return exact;
+  const folded = want.toLowerCase();
+  const starts = names.find((n) => String(n).toLowerCase().startsWith(folded));
+  if (starts) return starts;
+  return names.find((n) => String(n).toLowerCase().includes(folded)) || "";
+}
+
 function VariantConfirmRow({ leadId, item, onSaved }) {
-  const [model, setModel] = useState("");
-  const [variant, setVariant] = useState("");
+  const preferredModel = String(item.preferredModel || "").trim();
+  const preferredVariant = String(item.preferredVariant || "").trim();
+  const [model, setModel] = useState(preferredModel);
+  const [variant, setVariant] = useState(preferredVariant);
   const [models, setModels] = useState([]);
   const [variants, setVariants] = useState([]);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     get("/price-master").then((rows) => {
       const names = [...new Set((rows || []).map((r) => r.model).filter(Boolean))];
+      // Coulson may have just added this OEM model — keep the raw label visible.
+      if (preferredModel && !names.some((n) => _foldEq(n, preferredModel))) {
+        names.unshift(preferredModel);
+      }
       setModels(names);
-    }).catch(() => setModels([]));
-  }, []);
+      const picked = _pickOemHint(names, preferredModel);
+      if (picked) setModel(picked);
+    }).catch(() => {
+      setModels(preferredModel ? [preferredModel] : []);
+      if (preferredModel) setModel(preferredModel);
+    });
+  }, [preferredModel]);
   useEffect(() => {
     if (!model) { setVariants([]); return; }
-    get("/price-master/variants", { model }).then((rows) => setVariants(rows || [])).catch(() => setVariants([]));
-  }, [model]);
+    get("/price-master/variants", { model }).then((rows) => {
+      const list = rows || [];
+      const names = list.map((r) => r.variant).filter(Boolean);
+      let next = list;
+      if (preferredVariant && !names.some((n) => _foldEq(n, preferredVariant))) {
+        next = [{ variant: preferredVariant }, ...list];
+      }
+      setVariants(next);
+      const picked = _pickOemHint(next.map((r) => r.variant), preferredVariant);
+      if (picked) setVariant(picked);
+    }).catch(() => {
+      setVariants(preferredVariant ? [{ variant: preferredVariant }] : []);
+      if (preferredVariant) setVariant(preferredVariant);
+    });
+  }, [model, preferredVariant]);
   const save = async () => {
     setBusy(true);
     try {
@@ -1338,6 +1377,8 @@ function VariantConfirmCard({ lead, canConfirm, onSaved }) {
       unitSno: null,
       label: "This file",
       reason: lead.oemSkuReviewReason || "OEM did not name one variant.",
+      preferredModel: lead.oemSkuRawModel || "",
+      preferredVariant: lead.oemSkuRawVariant || "",
       raw: [lead.oemSkuRawModel, lead.oemSkuRawVariant, lead.oemSkuRawUpdatedLoadBody].filter(Boolean).join(" · "),
     });
   }
@@ -1350,6 +1391,8 @@ function VariantConfirmCard({ lead, canConfirm, onSaved }) {
       unitSno: sno,
       label: `Unit ${sno}${u.chassisNumber ? ` · ${u.chassisNumber}` : ""}`,
       reason: u.oemSkuReviewReason || "OEM did not name one variant.",
+      preferredModel: u.oemSkuRawModel || "",
+      preferredVariant: u.oemSkuRawVariant || "",
       raw: [u.oemSkuRawModel, u.oemSkuRawVariant, u.oemSkuRawUpdatedLoadBody].filter(Boolean).join(" · "),
     });
   });
