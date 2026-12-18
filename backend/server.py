@@ -1553,12 +1553,13 @@ def _require_action(lead, key, verb, act=None):
         raise HTTPException(409, f"This lead is not eligible for {verb} (status: {lead.get('currentStatus') or 'New'} / {_acct(lead)}).")
 
 
-async def _require_related_docs(lead, act=None, *, request_id="", extra_received=None):
-    """Block a save when KYC or extra-support proof is still outstanding.
+async def _require_related_docs(lead, act=None, *, request_id="", extra_received=None,
+                                require_extra=False):
+    """Block a save when KYC (and optionally extra-support proof) is outstanding.
 
     Production: every role. Test runtime: KYC only for executives so existing
-    convert-booking fixtures stay green; extra-support proof is always required
-    when OEM Extra Support Received is filled.
+    convert-booking fixtures stay green. OEM Extra Support proof is optional
+    until Mark Delivered — pass require_extra=True only on that step.
     """
     role = ((act or {}).get("role") or "").strip().lower()
     require_kyc = True
@@ -1566,7 +1567,7 @@ async def _require_related_docs(lead, act=None, *, request_id="", extra_received
         require_kyc = role == "executive"
     missing = await lead_docs.missing_related_docs(
         db, lead=lead, request_id=request_id, extra_received=extra_received,
-        require_kyc=require_kyc)
+        require_kyc=require_kyc, require_extra=require_extra)
     if missing:
         raise HTTPException(
             422,
@@ -6656,6 +6657,8 @@ async def approve_lead_request(request_id: str, user=Depends(current_user)):
         await db.lead_requests.update_one(
             {"requestId": request_id}, {"$set": {"status": "pending", "approvedBy": "", "approvedAt": ""}})
         raise HTTPException(422, "Attach the deal sheet before sending for approval.")
+    # OEM Extra Support proof is optional at Approve. Staff may attach the ASM/RM
+    # email early; Mark Delivered is what requires it when the amount is filled.
     live_for_extra = await db.leads.find_one({"leadId": existing_id}) if existing_id else None
     extra_needed = await _oem_extra_against_lead(live_for_extra, payload)
     if extra_needed > 0 and not await lead_docs.has_oem_extra_proof(
@@ -6663,17 +6666,6 @@ async def approve_lead_request(request_id: str, user=Depends(current_user)):
         await _copy_create_docs_from_sibling(
             "", mobile=payload.get("mobile") or "", name=payload.get("customerName") or "",
             viewer=user, request_id=request_id, kinds=("oem_extra_support",))
-    if extra_needed > 0 and not await lead_docs.has_oem_extra_proof(
-            db, request_id=request_id, lead_id=existing_id):
-        await db.lead_requests.update_one(
-            {"requestId": request_id},
-            {"$set": {"status": "pending", "approvedBy": "", "approvedByName": "", "approvedAt": ""}},
-        )
-        raise HTTPException(
-            422,
-            "OEM Extra Support needs the confirmation email from Siddharth Dubey (ASM) "
-            "or Siddharth Sharma (RM).",
-        )
     try:
         if existing_id:
             live = await db.leads.find_one({"leadId": existing_id})
@@ -15751,8 +15743,9 @@ async def mark_delivery(lead_id: str, body: DeliveryIn, act=Depends(actor), _des
     lead = await get_lead_or_404(lead_id)
     await _require_lead_visible(lead, act)
     lead = await _honour_catalog_price_already_paid(lead)
-    await _require_related_docs(lead, act)
     delivered = (body.delivered or "").lower() in ("yes", "true", "delivered", "1")
+    # KYC always. OEM Extra Support proof only when this save marks the vehicle delivered.
+    await _require_related_docs(lead, act, require_extra=delivered)
     role = ((act or {}).get("role") or "").strip().lower()
     # Closed leads are frozen for everyone. After Mark Delivered, staff stay locked;
     # owner may still correct paperwork until the lead is closed.

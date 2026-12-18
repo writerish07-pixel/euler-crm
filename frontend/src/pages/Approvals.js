@@ -221,8 +221,8 @@ export default function Approvals() {
               return (
               <div className="flex gap-2 justify-end">
                 <Button data-testid={`approve-${r.requestId}`}
-                  disabled={!!busy || r.kycComplete === false || r.oemExtraProofMissing || r.dealSheetMissing || gmBlocked}
-                  title={gmBlocked ? "Only the Owner can approve a deal that differs from Ex + RTO + Insurance" : (r.dealSheetMissing ? "Attach the deal sheet first" : (r.oemExtraProofMissing ? "Attach the ASM / RM extra-support email first" : undefined))}
+                  disabled={!!busy || r.kycComplete === false || r.dealSheetMissing || gmBlocked}
+                  title={gmBlocked ? "Only the Owner can approve a deal that differs from Ex + RTO + Insurance" : (r.dealSheetMissing ? "Attach the deal sheet first" : (r.oemExtraProofMissing ? "OEM Extra Support proof can wait until Mark Delivered" : undefined))}
                   onClick={() => act(r.requestId, "approve")}>
                   <Check size={14} /> Approve
                 </Button>

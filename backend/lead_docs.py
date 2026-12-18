@@ -421,9 +421,40 @@ async def has_extra_support_proof(db, *, request_id: str = "", lead_id: str = ""
     return await db[COLLECTION].find_one(q, _META_PROJ) is not None
 
 
+def lead_oem_extra_received(lead, extra_received=None) -> float:
+    """Best OEM Extra Support amount on a lead (pack units summed when present)."""
+    if extra_received is not None:
+        try:
+            return float(extra_received or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    lead = lead or {}
+    units = lead.get("units") if isinstance(lead.get("units"), list) else []
+    if units:
+        total = 0.0
+        for u in units:
+            if not isinstance(u, dict):
+                continue
+            try:
+                total += float(u.get("oemExtraSupportReceived") or 0)
+            except (TypeError, ValueError):
+                pass
+        if total > 0.01:
+            return total
+    try:
+        return float(lead.get("oemExtraSupportReceived") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 async def missing_related_docs(db, *, lead=None, request_id: str = "",
-                               extra_received=None, require_kyc: bool = True) -> list:
-    """KYC (and extra-support proof when Received > 0) still outstanding."""
+                               extra_received=None, require_kyc: bool = True,
+                               require_extra: bool = False) -> list:
+    """KYC (and, when asked, extra-support proof when Received > 0) still outstanding.
+
+    Extra-support proof is optional through create / approval / booking / scheme.
+    Pass require_extra=True at Mark Delivered so the ASM/RM email is mandatory then.
+    """
     lead = lead or {}
     lead_id = lead.get("leadId") or ""
     missing = []
@@ -432,10 +463,11 @@ async def missing_related_docs(db, *, lead=None, request_id: str = "",
             db, request_id=request_id, lead_id=lead_id,
             customer_type=lead.get("customerType") or "Individual",
             gstin=lead.get("gstin") or ""))
-    extra = extra_received if extra_received is not None else lead.get("oemExtraSupportReceived")
-    if extra_support_required(extra):
-        if not await has_extra_support_proof(db, request_id=request_id, lead_id=lead_id):
-            missing.append(EXTRA_SUPPORT_KIND)
+    if require_extra:
+        extra = lead_oem_extra_received(lead, extra_received)
+        if extra_support_required(extra):
+            if not await has_extra_support_proof(db, request_id=request_id, lead_id=lead_id):
+                missing.append(EXTRA_SUPPORT_KIND)
     return missing
 
 
