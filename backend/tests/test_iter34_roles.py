@@ -166,10 +166,15 @@ async def test_the_role_cannot_write_anything(oem):
 
 @pytest.mark.asyncio
 async def test_the_allowlist_is_the_whole_permission(oem):
-    """If this list grows, it should be a deliberate act with a test to match."""
+    """If this list grows, it should be a deliberate act with a test to match.
+
+    Logout + heartbeat added with Login Devices / Online presence (ee66933) so
+    outside OEM Finance can end a session and keep Online live without CRM access.
+    """
     allowed = authmod.EXTERNAL_ROLE_PATHS["oem_finance"]
     assert set(allowed) == {
         "/api/auth/me", "/api/auth/change-password",
+        "/api/auth/logout", "/api/auth/sessions/heartbeat",
         "/api/reports/oem-finance", "/api/reports/oem-monthly"}
 
 
