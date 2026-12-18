@@ -5,7 +5,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { Table, PANEL_MAX_H } from "./ui";
 
-test("tables scroll horizontally and grow with the page by default", async () => {
+test("tables keep a fixed box and scroll inside by default", async () => {
   const host = document.createElement("div");
   document.body.appendChild(host);
   await act(async () => {
@@ -19,11 +19,30 @@ test("tables scroll horizontally and grow with the page by default", async () =>
   });
   const pane = host.querySelector('[data-testid="table-scroll"]');
   expect(pane).toBeTruthy();
+  expect(pane.style.maxHeight).toBe(PANEL_MAX_H);
+  expect(pane.className).toContain("overflow-y-auto");
+  host.remove();
+});
+
+test("tables can opt out of the height cap", async () => {
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  await act(async () => {
+    createRoot(host).render(
+      <Table
+        columns={[{ key: "n", label: "N" }]}
+        rows={[{ n: 1 }]}
+        rowKey="n"
+        maxHeight={false}
+      />,
+    );
+  });
+  const pane = host.querySelector('[data-testid="table-scroll"]');
   expect(pane.style.maxHeight).toBe("");
   host.remove();
 });
 
-test("tables can opt into an internal height cap", async () => {
+test("tables can use an explicit internal height cap", async () => {
   const host = document.createElement("div");
   document.body.appendChild(host);
   await act(async () => {

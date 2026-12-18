@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { Landmark } from "lucide-react";
 import { get, post, apiErrorMessage } from "../lib/api";
 import { inr, fmtDate, todayISO } from "../lib/format";
-import { PageHeader, Table, Badge, Button, Field, Input, Select, Card, Modal } from "../components/ui";
+import { PageHeader, Table, Badge, Button, Field, Input, Select, Card, Modal, useRevealOnOpen } from "../components/ui";
 import { useAuth } from "../context/AuthContext";
 import { useLeadDrawer, LeadLink } from "../components/LeadLink";
 import PeriodBar from "../components/PeriodBar";
@@ -72,6 +72,7 @@ export default function Finance() {
   const [allFiles, setAllFiles] = useState([]);
   const [financerFilter, setFinancerFilter] = useState("");
   const [pendingOnly, setPendingOnly] = useState(() => searchParams.get("pending") === "1");
+  useRevealOnOpen(financerFilter || (pendingOnly ? "pending" : ""), "finance-file-heading");
   useEffect(() => {
     if (!isMoneyDesk) return undefined;
     get("/finance", { view: "pending" }).then(setAllFiles);

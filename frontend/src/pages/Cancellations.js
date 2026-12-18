@@ -3,7 +3,7 @@ import { Ban, Users, IndianRupee, RotateCcw } from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from "recharts";
 import { get } from "../lib/api";
 import { inr, compactInr, fmtDate } from "../lib/format";
-import { Card, PageHeader, StatCard, Table, Badge, Select } from "../components/ui";
+import { Card, PageHeader, StatCard, Table, Badge, Select, useRevealOnOpen } from "../components/ui";
 import ReportActions from "../components/ReportActions";
 
 const PERIODS = [
@@ -27,6 +27,7 @@ export default function Cancellations() {
   const [period, setPeriod] = useState("month");
   const [executive, setExecutive] = useState("");
   const [reason, setReason] = useState("");
+  useRevealOnOpen(reason, "cancel-events");
 
   const load = useCallback(() => {
     get("/reports/cancellations", {

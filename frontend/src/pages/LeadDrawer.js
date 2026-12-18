@@ -407,7 +407,7 @@ export default function LeadDrawer({ leadId, masters, onClose, onChanged }) {
         ];
 
   return (
-    <Drawer open onClose={onClose} width="max-w-3xl"
+    <Drawer open onClose={onClose} width="max-w-3xl" scroll={false}
       title={lead.customerName}
       subtitle={(
         <span className="flex flex-wrap items-center gap-2">
@@ -429,6 +429,8 @@ export default function LeadDrawer({ leadId, masters, onClose, onChanged }) {
           </div>
         : <DrawerActions lead={lead} actions={actions} refresh={refresh} onClose={onClose} onBooked={() => (execHandover ? refresh() : advance("price"))} />}
     >
+      <div className="flex-1 min-h-0 flex flex-col">
+      <div className="shrink-0">
       <div className="flex flex-wrap items-center gap-2 mb-4 min-w-0">
         <Badge>{lead.currentStatus}</Badge>
         <Badge>{lead.accountStatus}</Badge>
@@ -576,7 +578,9 @@ export default function LeadDrawer({ leadId, masters, onClose, onChanged }) {
       )}
 
       <Tabs tabs={tabs} active={execHandover && !["overview", "whatsapp", "activity", "payments"].includes(tab) ? "overview" : tab} onChange={setTab} />
+      </div>
 
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain" data-testid="lead-tab-scroll">
       {tab === "units" && !fieldView && packUnits && (
         <UnitsTab
           lead={lead}
@@ -624,6 +628,8 @@ export default function LeadDrawer({ leadId, masters, onClose, onChanged }) {
       {!fieldView && tab === "insurance" && isOwner && <InsuranceTab lead={lead} masters={masters} />}
       {!fieldView && tab === "whatsapp" && <LeadWhatsApp leadId={lead.leadId} />}
       {tab === "activity" && <ActivityTab lead={lead} activities={data.activities} masters={masters} onSaved={refresh} readOnly={fieldView} />}
+      </div>
+      </div>
     </Drawer>
   );
 }

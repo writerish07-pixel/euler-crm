@@ -409,7 +409,7 @@ export default function OemClaims({ missingVehicleOnly = false }) {
       </form>
 
       {groupByChassis && (
-        <div className="space-y-3 mb-6" data-testid="oem-chassis-trail">
+        <div className="space-y-3 mb-6 overflow-y-auto overscroll-contain" data-testid="oem-chassis-trail" style={{ maxHeight: "min(28rem, calc(100dvh - 14rem))" }}>
           {chassisGroups.length === 0 ? (
             <p className="text-sm text-ink-faint">No chassis trail matches this filter.</p>
           ) : chassisGroups.map((g) => (

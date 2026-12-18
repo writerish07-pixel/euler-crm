@@ -13,7 +13,7 @@ import {
   eulerChassisList, eulerFile, groupCoulsonByChassis, liveCoulsonRows,
   claimAmountMismatch, claimIsComplete, missingFromApp, missingFromCoulson, registerStatus,
 } from "../lib/claimsDeskList";
-import { PageHeader, Table, Badge, Button, Card, Input } from "../components/ui";
+import { PageHeader, Table, Badge, Button, Card, Input, ScrollBox, PANEL_MAX_H, useRevealOnOpen } from "../components/ui";
 import { useLeadDrawer, LeadLink } from "../components/LeadLink";
 import { useAuth } from "../context/AuthContext";
 import PeriodBar from "../components/PeriodBar";
@@ -101,6 +101,7 @@ export default function ClaimsDesk() {
 
   useEffect(() => { load(); }, [load]);
   const { openLead, drawer } = useLeadDrawer(load);
+  useRevealOnOpen(selectedId, "claims-desk-detail");
 
   const setParam = (key, value) => {
     const next = new URLSearchParams(params);
@@ -371,7 +372,7 @@ export default function ClaimsDesk() {
             {appVisible.length} claim files in this app. Still to collect {inr(appFiles.filter((file) => file.bucket !== "paid").reduce((sum, file) => sum + file.due, 0))}.
             {mirror.syncedAt ? ` Coulson synced ${fmtDate(String(mirror.syncedAt).slice(0, 10))}.` : ""}
           </p>
-          <div className="space-y-2 md:hidden" data-testid="claims-mobile-list">
+          <div className="space-y-2 md:hidden overflow-y-auto overscroll-contain" data-testid="claims-mobile-list" style={{ maxHeight: PANEL_MAX_H }}>
             {appVisible.length ? appVisible.map((file) => (
               <div key={file.id} data-testid={`claims-mobile-${file.id}`} onClick={() => setSelectedId(file.id)}
                 className="w-full cursor-pointer rounded-xl border border-line bg-white p-3 text-left">
@@ -468,7 +469,7 @@ export default function ClaimsDesk() {
             {coulsonVisible.length} Coulson claims. Grouped by chassis so every claim on one vehicle stays together.
             {!chassisFilter && !statusFilter && !missingOnly && !q && heldOff ? ` ${heldOff} older claim${heldOff === 1 ? " is" : "s are"} kept off this list because Coulson no longer shows ${heldOff === 1 ? "it" : "them"}.` : ""}
           </p>
-          <div className="space-y-3" data-testid="coulson-chassis-groups">
+          <div className="space-y-3 overflow-y-auto overscroll-contain" data-testid="coulson-chassis-groups" style={{ maxHeight: PANEL_MAX_H }}>
             {chassisGroups.length ? chassisGroups.map((group) => (
               <Card key={group.chassis} className="p-3" data-testid={`coulson-chassis-${group.chassis}`}>
                 <button type="button" className="font-mono text-sm font-semibold text-cobalt" onClick={() => setParam("chassis", group.chassis === "No chassis" ? "" : group.chassis)}>
@@ -611,7 +612,7 @@ function SchemeDetail({ file, isMoneyDesk, onMatch, onReceipt, onSettle, onDrop,
   const row = file.scheme;
   const relink = file.next === "Relink";
   return (
-    <Card className="mt-4 p-4" data-testid="claims-desk-detail">
+    <Card className="mt-4 p-4 overflow-y-auto overscroll-contain" data-testid="claims-desk-detail" style={{ maxHeight: PANEL_MAX_H }}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="font-heading font-bold text-ink">{row.customer || "Claim"}</div>
@@ -669,7 +670,7 @@ function EulerDetail({ row, file, onMatch, onDone, onClose, trail, onOpenClaim }
   const match = registerMatchOf(row);
   const lines = rowLineItems(row);
   return (
-    <Card className="mt-4 p-4" data-testid="claims-desk-detail">
+    <Card className="mt-4 p-4 overflow-y-auto overscroll-contain" data-testid="claims-desk-detail" style={{ maxHeight: PANEL_MAX_H }}>
       <div className="font-heading font-bold text-ink">{row.claimNumber}</div>
       <div className="text-sm text-ink-soft mt-1">
         {registerStatus(row.status) || "Open"}. Claimed {inr(row.claimedAmount)}.

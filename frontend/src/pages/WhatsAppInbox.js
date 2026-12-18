@@ -161,7 +161,7 @@ export default function WhatsAppInbox() {
             </div>
           </Card>
 
-          <Card className="p-4 min-h-[20rem]">
+          <Card className="p-4 min-h-[20rem] max-h-[min(36rem,calc(100dvh-12rem))] overflow-y-auto overscroll-contain" data-testid="wa-thread-pane">
             {active ? (
               <>
                 <div className="flex flex-wrap items-baseline gap-2 pb-3 mb-3 border-b border-line">
