@@ -538,6 +538,11 @@ async def sync_from_coulson(db, *, username=None, password=None, on_body_adopted
     # Snapshot yard/sold models before PRESENT is replaced — billed-today
     # chassis have already left the yard pull but still sit in oem_inventory.
     model_index = await chassis_model_index(db)
+    try:
+        import chassis_cost as chassis_cost_mod
+        await chassis_cost_mod.stamp_new_docs_with_quota(db, inv_docs, source="yard_sync")
+    except Exception:
+        log.exception("chassis cost stamp on yard sync failed")
     await db.oem_inventory.delete_many({})
     if inv_docs:
         await db.oem_inventory.insert_many(inv_docs)
@@ -563,6 +568,11 @@ async def sync_from_coulson(db, *, username=None, password=None, on_body_adopted
         doc["stockStatus"] = "transit"
         doc.update(_transit_live_fields(v))
         transit_docs.append(doc)
+    try:
+        import chassis_cost as chassis_cost_mod
+        await chassis_cost_mod.stamp_new_docs_with_quota(db, transit_docs, source="transit_sync")
+    except Exception:
+        log.exception("chassis cost stamp on transit sync failed")
     await db.oem_inventory_transit.delete_many({})
     if transit_docs:
         await db.oem_inventory_transit.insert_many(transit_docs)
@@ -1116,6 +1126,11 @@ async def replace_sold_inventory(db, vehicles, oem_by_id, by_key, *, complete=Tr
             continue
         seen.add(ch)
         docs.append(doc)
+    try:
+        import chassis_cost as chassis_cost_mod
+        await chassis_cost_mod.stamp_new_docs_with_quota(db, docs, source="sold_sync")
+    except Exception:
+        log.exception("chassis cost stamp on sold sync failed")
     existing = await db.oem_sold.count_documents({})
     if not docs:
         return existing
@@ -4655,6 +4670,11 @@ async def inventory_counts(db):
 
 async def list_inventory(db, model=None, variant=None, *, family=False):
     rows = [r async for r in db.oem_inventory.find({}).sort("model", 1)]
+    try:
+        import chassis_cost as chassis_cost_mod
+        await chassis_cost_mod.merge_stamps_into_docs(db, rows)
+    except Exception:
+        log.exception("merge chassis cost into yard list failed")
     if not model:
         return rows
     if family or variant:
@@ -4664,6 +4684,11 @@ async def list_inventory(db, model=None, variant=None, *, family=False):
 
 async def list_transit_inventory(db, model=None):
     rows = [r async for r in db.oem_inventory_transit.find({}).sort("model", 1)]
+    try:
+        import chassis_cost as chassis_cost_mod
+        await chassis_cost_mod.merge_stamps_into_docs(db, rows)
+    except Exception:
+        log.exception("merge chassis cost into transit list failed")
     if not model:
         return rows
     return [r for r in rows if str(r.get("model") or "") == str(model)]

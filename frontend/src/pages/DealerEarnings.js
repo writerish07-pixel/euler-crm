@@ -19,6 +19,7 @@ export default function DealerEarnings() {
   const margin = rows.reduce((s, r) => s + Number(r.dealerMarginNetExGst || 0), 0);
   const scheme = rows.reduce((s, r) => s + Number(r.dealerSchemeRetained || 0), 0);
   const oemExtra = rows.reduce((s, r) => s + Number(r.oemExtraSupportRetained || 0), 0);
+  const buyAdv = rows.reduce((s, r) => s + Number(r.oemBuyAdvantage || 0), 0);
   const funded = rows.reduce((s, r) => s + Number(r.dealerFundedBenefit || 0), 0);
   const writeOff = rows.reduce((s, r) => s + Number(r.oemUnpayableWriteOff || 0), 0);
 
@@ -27,11 +28,12 @@ export default function DealerEarnings() {
       <PageHeader title="Dealer Earnings" subtitle="Owner-only margin & retained-benefit analytics"
         actions={<ReportActions onRefresh={load} showRebuild />} />
       <PeriodBar month={period.month} year={period.year} onChange={period.onChange} />
-      <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4 mb-6">
+      <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-7 gap-4 mb-6">
         <StatCard label="Total Dealer Earnings" value={inr(total)} icon={Coins} tone="text-amber-600" />
         <StatCard label="Dealer Margin (Net)" value={inr(margin)} tone="text-cobalt" />
         <StatCard label="Scheme Retained" value={inr(scheme)} tone="text-emerald-600" />
         <StatCard label="OEM Extra Retained" value={inr(oemExtra)} tone="text-amber-700" />
+        <StatCard label="OEM buy advantage" value={inr(buyAdv)} tone="text-amber-800" />
         <StatCard label="Dealer-Funded Benefit" value={funded ? `−${inr(funded)}` : inr(0)} tone="text-rose-600" />
         <StatCard label="Unpayable / Dropped" value={writeOff ? `−${inr(writeOff)}` : inr(0)} tone="text-rose-600" />
       </div>
@@ -41,10 +43,17 @@ export default function DealerEarnings() {
           { key: "customerName", label: "Customer", render: (r) => <span className="font-semibold">{r.customerName}</span> },
           { key: "model", label: "Vehicle", render: (r) => <div className="text-sm">{r.model}<div className="text-xs text-ink-faint">{r.variant}</div></div> },
           { key: "executive", label: "Executive" },
+          { key: "chassisPriceBasis", label: "Cost", render: (r) => (
+            r.chassisPriceBasis
+              ? <Badge>{String(r.chassisPriceBasis).toUpperCase()} · {inr(r.chassisCostEx)}</Badge>
+              : "—"
+          ) },
           { key: "dealerMarginNetExGst", label: "Margin (Net)", align: "right", mono: true, render: (r) => inr(r.dealerMarginNetExGst) },
           { key: "dealerSchemeRetained", label: "Scheme Retained", align: "right", mono: true, render: (r) => inr(r.dealerSchemeRetained) },
           { key: "oemExtraSupportRetained", label: "OEM Extra Retained", align: "right", mono: true,
             render: (r) => <span className="text-amber-700">{inr(r.oemExtraSupportRetained)}</span> },
+          { key: "oemBuyAdvantage", label: "Buy advantage", align: "right", mono: true,
+            render: (r) => <span className="text-amber-800">{inr(r.oemBuyAdvantage)}</span> },
           { key: "dealerInsuranceIncome", label: "Insurance Inc.", align: "right", mono: true, render: (r) => inr(r.dealerInsuranceIncome) },
           { key: "dealerFundedBenefit", label: "Dealer-Funded Benefit", align: "right", mono: true,
             render: (r) => {
@@ -63,8 +72,9 @@ export default function DealerEarnings() {
         rows={rows}
       />
       <p className="text-xs text-ink-faint mt-3">
-        Total Earnings = Margin + Scheme Retained + OEM Extra Retained + insurance expected + extras
-        − Dealer-Funded Benefit − unpayable / dropped OEM claims. Insurance is the delivery expected payout until an agent MIS is uploaded, which overwrites that amount. OEM Extra that was dropped or rejected with no refile is out of retained.
+        Total Earnings = Margin + Scheme Retained + OEM Extra Retained + OEM buy advantage (list − locked chassis cost)
+        + insurance expected + extras − Dealer-Funded Benefit − unpayable / dropped OEM claims.
+        Cx Demand and deals are not changed by the cost lock.
       </p>
     </div>
   );

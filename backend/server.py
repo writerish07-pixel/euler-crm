@@ -49,6 +49,7 @@ import team_scope
 import inventory_check
 import workshop_api
 import sip_balance_api
+import chassis_cost
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -1842,6 +1843,32 @@ async def recompute_lead(lead_id):
     extra_from_cx = 0.0
     if derived_pass and derived_pass.get("applied"):
         extra_from_cx = ce.round2(ce.num(derived_pass.get("extraFromCustomer")))
+    # Per-chassis old/new cost lock → buy-side advantage vs current list.
+    # Cx Demand / deals are never rewritten here.
+    _oem_buy_adv = 0.0
+    _chassis_cost = ce.num(lead.get("chassisCostEx"))
+    _chassis_basis = str(lead.get("chassisPriceBasis") or "").strip().lower()
+    if oem_sync.is_same_order_pack(lead):
+        for _u in (lead.get("units") or []):
+            if not isinstance(_u, dict):
+                continue
+            _ucost = ce.num(_u.get("chassisCostEx"))
+            if _ucost <= 0:
+                continue
+            _ulist = await chassis_cost.list_ex_for_sku(
+                db, _u.get("model") or lead.get("interestedModel") or "",
+                _u.get("variant") or lead.get("variant") or "")
+            if _ulist <= 0:
+                _ulist = ce.num(_u.get("exShowroom") or lead.get("exShowroom"))
+            _oem_buy_adv = ce.round2(_oem_buy_adv + chassis_cost.buy_advantage(
+                cost_ex=_ucost, list_ex=_ulist, price_basis=_u.get("chassisPriceBasis") or ""))
+    elif _chassis_cost > 0:
+        _list_ex = await chassis_cost.list_ex_for_sku(
+            db, lead.get("interestedModel") or "", lead.get("variant") or "")
+        if _list_ex <= 0:
+            _list_ex = ce.num(lead.get("exShowroom"))
+        _oem_buy_adv = chassis_cost.buy_advantage(
+            cost_ex=_chassis_cost, list_ex=_list_ex, price_basis=_chassis_basis)
     actual_gvc = ce.num(totals.get("grossVehicleCost"))
     # A booked deal keeps its gross when RTO or insurance comes in cheaper.
     # Additional already moved against the actual charges.
@@ -1895,9 +1922,11 @@ async def recompute_lead(lead_id):
         # Margin + retained + payout + extras − dealer-funded scheme benefit − OEM
         # write-offs. Extra Support that OEM will not pay is already excluded from
         # _oem_extra_earn. OEM claim receivables still never enter this total.
+        # oemBuyAdvantage: chassis locked below current list (old-rate stock / advance).
+        "oemBuyAdvantage": _oem_buy_adv,
         "dealerTotalEarnings": ce.round2(
             margin["marginNetExGst"] + income["retainedIncomeTotal"] + _oem_extra_earn
-            + extra_income + _dealer_ins_income + extra_from_cx
+            + extra_income + _dealer_ins_income + extra_from_cx + _oem_buy_adv
             - _dealer_funded_benefit
             - _wo["oemUnpayableScheme"]),
         # Engine summary lives here — NOT in schemeAllocation.
@@ -1973,9 +2002,10 @@ async def recompute_lead(lead_id):
             ce.num((u or {}).get("extraIncomeFromCustomer")) for u in (pack_units or [])))
         updates["extraIncomeFromCustomer"] = pack_extra
         updates["dealerMarginNetExGst"] = ce.round2(margin["marginNetExGst"] + pack_extra)
+        updates["oemBuyAdvantage"] = _oem_buy_adv
         updates["dealerTotalEarnings"] = ce.round2(
             margin["marginNetExGst"] + income["retainedIncomeTotal"] + _oem_extra_earn
-            + extra_income + _dealer_ins_income + pack_extra
+            + extra_income + _dealer_ins_income + pack_extra + _oem_buy_adv
             - _dealer_funded_benefit
             - _wo["oemUnpayableScheme"])
     # Authoritative Insurance Benefit projection (parallel to loyaltyBonus offer field).
@@ -2036,6 +2066,9 @@ async def recompute_lead(lead_id):
             "campaignIncentive": merged.get("campaignIncentive", 0),
             "otherIncome": merged.get("otherIncome", 0),
             "oemExtraSupportRetained": _oem_extra_earn,
+            "oemBuyAdvantage": updates.get("oemBuyAdvantage", 0),
+            "chassisCostEx": merged.get("chassisCostEx", 0),
+            "chassisPriceBasis": merged.get("chassisPriceBasis", ""),
             "oemUnpayableWriteOff": _wo["oemUnpayableWriteOff"],
             "oemUnpayableScheme": _wo["oemUnpayableScheme"],
             "oemUnpayableExtraSupport": _wo["oemUnpayableExtraSupport"],
@@ -16976,6 +17009,123 @@ async def claim_reconciliation_report():
                     "from Euler's claim settlements, matched on chassis."}
 
 
+class ChassisCostConfigIn(BaseModel):
+    hikeDate: str = ""
+    oldRateUnitsLeft: Optional[int] = None
+    rates: Optional[List[dict]] = None
+    active: Optional[bool] = None
+
+
+class ChassisStampIn(BaseModel):
+    chassis: str
+    priceBasis: str  # old | new
+    model: str = ""
+    variant: str = ""
+    costEx: Optional[float] = None
+
+
+@api.get("/chassis-cost", dependencies=[Depends(owner_only)])
+async def get_chassis_cost_config():
+    """Owner: price-hike lock config + remaining old-rate advance units."""
+    return await chassis_cost.get_config(db)
+
+
+@api.put("/chassis-cost", dependencies=[Depends(owner_only)])
+async def put_chassis_cost_config(body: ChassisCostConfigIn, user=Depends(current_user)):
+    rates = body.rates
+    if rates is not None:
+        clean_rates = []
+        for row in rates:
+            if not isinstance(row, dict):
+                continue
+            model = str(row.get("model") or "").strip()
+            if not model:
+                continue
+            clean_rates.append({
+                "model": model,
+                "variant": str(row.get("variant") or "").strip(),
+                "oldEx": ce.round2(ce.num(row.get("oldEx"))),
+                "newEx": ce.round2(ce.num(row.get("newEx"))),
+            })
+        rates = clean_rates
+    return await chassis_cost.save_config(
+        db,
+        hike_date=body.hikeDate or "",
+        old_rate_units_left=body.oldRateUnitsLeft,
+        rates=rates,
+        active=body.active,
+        user=user.get("email") or user.get("name") or "",
+    )
+
+
+@api.post("/chassis-cost/bulk-mark-old", dependencies=[Depends(owner_only)])
+async def chassis_cost_bulk_mark_old(user=Depends(current_user)):
+    """Stamp yard + transit + sold-this-month chassis as old. Advance quota unchanged."""
+    result = await chassis_cost.bulk_mark_old(
+        db, user=user.get("email") or user.get("name") or "")
+    # Refresh earnings for patched leads (Cx Demand untouched).
+    lead_ids = []
+    async for lead in db.leads.find({"chassisPriceBasis": "old"}, {"leadId": 1}):
+        if lead.get("leadId"):
+            lead_ids.append(lead["leadId"])
+    recomputed = 0
+    for lid in lead_ids[:500]:
+        await recompute_lead(lid)
+        recomputed += 1
+    result["earningsRecomputed"] = recomputed
+    return result
+
+
+@api.put("/chassis-cost/stamp", dependencies=[Depends(owner_only)])
+async def chassis_cost_stamp_one(body: ChassisStampIn, user=Depends(current_user)):
+    """Owner override: set one chassis to old or new (nudges advance counter when flipping)."""
+    ch = (body.chassis or "").strip().upper()
+    if not ch:
+        raise HTTPException(422, "Chassis is required")
+    basis = "old" if str(body.priceBasis or "").lower().startswith("old") else "new"
+    cfg = await chassis_cost.get_config(db)
+    prev = await chassis_cost.get_stamp(db, ch)
+    cost = body.costEx
+    if cost is None or ce.num(cost) <= 0:
+        stamp = await chassis_cost.stamp_chassis(
+            db, chassis=ch, basis=basis, source="owner_override",
+            model=body.model, variant=body.variant, config=cfg)
+    else:
+        stamp = await chassis_cost.upsert_stamp(
+            db, chassis=ch, cost_ex=ce.num(cost), price_basis=basis,
+            source="owner_override", model=body.model, variant=body.variant)
+    # Nudge advance quota when flipping advance-related stamps
+    left = int(cfg.get("oldRateUnitsLeft") or 0)
+    prev_basis = (prev or {}).get("priceBasis") or ""
+    if prev_basis == "old" and basis == "new":
+        left += 1
+        await chassis_cost.save_config(
+            db, old_rate_units_left=left, user=user.get("email") or "",
+            hike_date=cfg.get("hikeDate"), rates=cfg.get("rates"),
+            active=cfg.get("active"), bulk_marked_at=cfg.get("bulkMarkedAt") or None)
+    elif prev_basis != "old" and basis == "old" and left > 0:
+        left -= 1
+        await chassis_cost.save_config(
+            db, old_rate_units_left=left, user=user.get("email") or "",
+            hike_date=cfg.get("hikeDate"), rates=cfg.get("rates"),
+            active=cfg.get("active"), bulk_marked_at=cfg.get("bulkMarkedAt") or None)
+    for coll in ("oem_inventory", "oem_inventory_transit", "oem_sold"):
+        await db[coll].update_many(
+            {"chassis": ch},
+            {"$set": {
+                "costEx": stamp["costEx"],
+                "priceBasis": stamp["priceBasis"],
+                "costSource": stamp.get("source") or "",
+            }},
+        )
+    await chassis_cost.mirror_stamps_to_leads(db, [ch])
+    async for lead in db.leads.find(
+        {"$or": [{"chassisNumber": ch}, {"units.chassisNumber": ch}]}, {"leadId": 1}
+    ):
+        await recompute_lead(lead["leadId"])
+    return {"stamp": stamp, "config": await chassis_cost.get_config(db)}
+
+
 @api.get("/inventory")
 async def list_oem_inventory(model: Optional[str] = None, variant: Optional[str] = None,
                              family: bool = False, _user=Depends(current_user)):
@@ -21251,7 +21401,9 @@ async def list_dealer_earnings(month: Optional[str] = None, year: Optional[str] 
                        else de.get("extraDealerIncomeTotal"))
         funded = ce.num(l.get("dealerFundedBenefit") if l.get("dealerFundedBenefit") is not None
                         else de.get("dealerFundedBenefit"))
-        total = ce.round2(margin + scheme + extra_retained + ins + extra - funded
+        buy_adv = ce.num(l.get("oemBuyAdvantage") if l.get("oemBuyAdvantage") is not None
+                         else de.get("oemBuyAdvantage"))
+        total = ce.round2(margin + scheme + extra_retained + ins + extra + buy_adv - funded
                           - wo["oemUnpayableScheme"])
         rows.append({
             "leadId": lid,
@@ -21268,6 +21420,10 @@ async def list_dealer_earnings(month: Optional[str] = None, year: Optional[str] 
             "oemExtraSupportReceived": oem["oemExtraSupportReceived"],
             "oemExtraSupportPassed": oem["oemExtraSupportPassed"],
             "oemExtraSupportRetained": extra_retained,
+            "oemBuyAdvantage": buy_adv,
+            "chassisCostEx": ce.num(l.get("chassisCostEx") if l.get("chassisCostEx") is not None
+                                    else de.get("chassisCostEx")),
+            "chassisPriceBasis": l.get("chassisPriceBasis") or de.get("chassisPriceBasis") or "",
             "oemUnpayableWriteOff": wo["oemUnpayableWriteOff"],
             "totalDealerEarnings": total,
             "dealerTotalEarnings": total,
@@ -23175,6 +23331,7 @@ async def startup():
         await db.oem_inventory.create_index("chassis")
         await db.oem_sold.create_index("chassis")
         await db.oem_sold.create_index("mobile")
+        await db.oem_chassis_cost.create_index("chassis", unique=True)
         await db.oem_invoices.create_index("invoiceNumber")
         await db.oem_invoices.create_index("chassis")
         await db.oem_chassis_ledger.create_index("chassis", unique=True)
