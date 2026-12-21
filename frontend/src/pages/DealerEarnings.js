@@ -10,8 +10,13 @@ import { usePeriodState } from "../lib/period";
 
 export default function DealerEarnings() {
   const [data, setData] = useState({ rows: [], total: 0 });
+  const [loadError, setLoadError] = useState("");
   const period = usePeriodState();
-  const load = useCallback(() => get("/dealer-earnings", period.params).then(setData).catch(() => {
+  const load = useCallback(() => get("/dealer-earnings", period.params).then((payload) => {
+    setLoadError("");
+    setData(payload || { rows: [], total: 0 });
+  }).catch(() => {
+    setLoadError("Dealer earnings did not load. Refresh to try again.");
     toast.error("Could not load dealer earnings");
   }), [period.params]);
   useEffect(() => { load(); }, [load]);
@@ -28,6 +33,7 @@ export default function DealerEarnings() {
       <PageHeader title="Dealer Earnings" subtitle="Owner-only margin & retained-benefit analytics"
         actions={<ReportActions onRefresh={load} showRebuild />} />
       <PeriodBar month={period.month} year={period.year} onChange={period.onChange} />
+      {loadError ? <p className="text-sm text-rose-700 mb-3" data-testid="dealer-earnings-error">{loadError}</p> : null}
       <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-7 gap-4 mb-6">
         <StatCard label="Total Dealer Earnings" value={inr(total)} icon={Coins} tone="text-amber-600" />
         <StatCard label="Dealer Margin (Net)" value={inr(margin)} tone="text-cobalt" />
