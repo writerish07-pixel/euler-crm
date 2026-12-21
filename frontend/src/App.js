@@ -22,6 +22,7 @@ import ExecutiveIncentive from "./pages/ExecutiveIncentive";
 import Payments from "./pages/Payments";
 import Deliveries from "./pages/Deliveries";
 import OemBilling from "./pages/OemBilling";
+import BodyChangeRegister from "./pages/BodyChangeRegister";
 import Finance from "./pages/Finance";
 import Insurance from "./pages/Insurance";
 import ClaimsRoute, { OemClaimsRoute } from "./pages/ClaimsRoute";
@@ -190,6 +191,7 @@ function AppRoutes() {
       <Route path="/insurance-agents" element={P(<InsuranceAgents />, { ownerOnly: true })} />
       <Route path="/deliveries" element={P(<Deliveries />)} />
       <Route path="/oem-billing" element={P(<OemBilling />, { oemClaimDesk: true })} />
+      <Route path="/body-change-register" element={P(<BodyChangeRegister />, { oemClaimDesk: true })} />
       <Route path="/claims" element={P(<ClaimsRoute />, { oemClaimDesk: true })} />
       {/* Euler's own claim workflow. The new Claims page can send these routes
           back into itself. Classic mode still renders the original screens. */}

@@ -28,7 +28,24 @@ import Inventory from "./Inventory";
 function jsonFor(url) {
   const path = String(url);
   if (path === "/inventory") return [{ chassis: "MD9YARD01", model: "Turbo Max", variant: "Maxx (PV)" }];
-  if (path === "/inventory/transit") return [];
+  if (path === "/inventory/transit") {
+    return [{
+      chassis: "MD9TRANSIT01",
+      model: "Turbo Max",
+      variant: "Maxx (PV)",
+      destinationCity: "Jaipur",
+      epodStatus: "DISPATCHED",
+      transporterName: "Euler Logistics",
+      truckNumber: "RJ14AB1234",
+      lrNumbers: "LR-7788",
+      driverName: "Ramesh",
+      driverPhone: "9829000001",
+      sourceName: "Pune Plant",
+      transportationMode: "By Truck",
+      vehicleEta: 2,
+      hasEpodEntry: true,
+    }];
+  }
   if (path === "/inventory/held") return [];
   if (path === "/inventory/sold") {
     return [{ chassis: "MD9SOLD01", soldDate: "2026-10-14", customerName: "AMEERCHAND GURJAR" }];
@@ -81,6 +98,27 @@ test("inventory register has sold and received tabs", async () => {
   });
   expect(host.querySelector('[data-testid="inventory-received-month"]')).toBeTruthy();
   expect(host.textContent).toContain("MD9RECV01");
+  await act(async () => { root.unmount(); });
+  host.remove();
+});
+
+test("in transit tab shows Coulson e-POD transported details", async () => {
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  await act(async () => { root.render(<Inventory />); });
+  await act(async () => { await Promise.resolve(); });
+  await act(async () => { await Promise.resolve(); });
+  await act(async () => {
+    host.querySelector('[data-testid="inv-tab-transit"]').click();
+  });
+  expect(host.textContent).toContain("MD9TRANSIT01");
+  expect(host.textContent).toContain("Euler Logistics");
+  expect(host.textContent).toContain("RJ14AB1234");
+  expect(host.textContent).toContain("LR-7788");
+  expect(host.textContent).toContain("Ramesh");
+  expect(host.textContent).toContain("Pune Plant");
+  expect(host.textContent).toContain("DISPATCHED");
   await act(async () => { root.unmount(); });
   host.remove();
 });

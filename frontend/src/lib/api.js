@@ -168,6 +168,7 @@ export function isSlowReportPath(url) {
     || p === "/quotations"
     || p === "/cancellations"
     || p === "/dealer-earnings"
+    || p === "/body-change-register"
     || p === "/edit-log"
     || p === "/audit-log"
     || p === "/price-list"

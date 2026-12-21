@@ -54,6 +54,7 @@ const NAV = [
   { section: "Fulfilment", items: [
     { to: "/deliveries", label: "Delivery Tracker", icon: Truck },
     { to: "/oem-billing", label: "OEM Billing", icon: ReceiptText, oemClaimDesk: true },
+    { to: "/body-change-register", label: "Body Change Register", icon: ReceiptText, oemClaimDesk: true },
   ]},
   { section: "OEM & Commercial", items: [
     // Two different registers, deliberately named apart: the first is the dealer's
