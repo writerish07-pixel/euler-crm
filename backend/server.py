@@ -14837,12 +14837,16 @@ async def list_oem_pdi_pending():
 async def list_body_change_register(month: Optional[str] = None, year: Optional[str] = None):
     """Chassis billed to the customer on a different body than the company billed the dealer.
 
-    Reconcile only records the customer body on the Sold row. This GET does not
-    reprice leads or change billing, yard, or earnings logic.
+    Reconcile records the customer body on the Sold row. Live files then take
+    that body through the same adopt path as OEM Billing. Dealer Earnings stays
+    a read and does not do this work.
     """
     period = _parse_period(month, year)
     try:
         await oem_sync.reconcile_customer_billed_bodies(db)
+        await oem_sync.adopt_customer_billed_bodies_on_leads(
+            db, on_body_adopted=_reprice_after_sold_body,
+            on_variants_corrected=_reprice_exact_variant_units)
     except Exception:
         logging.exception("Body change register could not reconcile customer-billed bodies")
     rows = await oem_sync.list_body_change_register(db)
@@ -21443,16 +21447,9 @@ async def list_dealer_earnings(month: Optional[str] = None, year: Optional[str] 
             (delivery expected; MIS overwrites) + extras − dealer-funded
             benefit − unpayable OEM.
     """
-    # Body adoption reprices leads. Doing that on this GET held the register
-    # past the browser timeout, and the page then showed no rows.
-    try:
-        for lid in await chassis_cost.refresh_after_oem_sync(db):
-            # Keep stored earnings in step with stamps; GET still live-computes below.
-            lead = await db.leads.find_one({"leadId": lid}, {"oemBuyAdvantage": 1, "chassisCostEx": 1})
-            if lead and (ce.num(lead.get("chassisCostEx")) <= 0 or lead.get("oemBuyAdvantage") is None):
-                await recompute_lead(lid)
-    except Exception:
-        logging.exception("chassis cost refresh before dealer earnings failed")
+    # This GET only reads. Stamp refresh, body adoption, and reprice stay on
+    # Coulson sync and OEM Billing, so opening the register cannot rewrite
+    # every chassis or sit past the browser timeout.
     leads = await _commercial_leads()
     # Fallback extras from dealer_earnings docs when lead mirror is thin.
     de_by = {r.get("leadId"): r for r in await db.dealer_earnings.find().to_list(None)}
@@ -21465,63 +21462,74 @@ async def list_dealer_earnings(month: Optional[str] = None, year: Optional[str] 
     claims_by = {}
     for c in await db.claims.find({"manual": {"$ne": True}}).to_list(None):
         claims_by.setdefault(c.get("leadId"), []).append(c)
+    chassis_ids = []
+    for lead in leads:
+        chassis_ids.extend(chassis_cost._lead_chassis_list(lead))
+    stamps = await chassis_cost.stamps_by_chassis(db, chassis_ids)
+    cost_config = await chassis_cost.get_config(db)
+    price_rows = await db.price_master.find({}).to_list(2000)
     rows = []
     for l in leads:
         lid = l.get("leadId")
         de = de_by.get(lid) or {}
-        oem = ce.compute_oem_extra_support(l)
-        wo = ce.unpayable_write_off_from_claims(claims_by.get(lid) or [])
-        extra_retained = 0.0 if wo["extraSupportUnpayable"] else oem["oemExtraSupportRetained"]
-        margin = ce.num(l.get("dealerMarginNetExGst") if l.get("dealerMarginNetExGst") is not None
-                        else de.get("dealerMarginNetExGst"))
-        scheme = ce.num(l.get("dealerSchemeRetained") if l.get("dealerSchemeRetained") is not None
-                        else de.get("dealerSchemeRetained"))
-        if lid in ins_by_lead:
-            ins = ins_by_lead[lid]
-        else:
-            ins = ce.num(l.get("dealerInsuranceIncome") if l.get("dealerInsuranceIncome") is not None
-                         else de.get("dealerInsuranceIncome"))
-        extra = ce.num(l.get("extraDealerIncomeTotal") if l.get("extraDealerIncomeTotal") is not None
-                       else de.get("extraDealerIncomeTotal"))
-        funded = ce.num(l.get("dealerFundedBenefit") if l.get("dealerFundedBenefit") is not None
-                        else de.get("dealerFundedBenefit"))
         try:
-            buy = await chassis_cost.earnings_buy_fields(db, l)
+            oem = ce.compute_oem_extra_support(l)
+            wo = ce.unpayable_write_off_from_claims(claims_by.get(lid) or [])
+            extra_retained = 0.0 if wo["extraSupportUnpayable"] else oem["oemExtraSupportRetained"]
+            margin = ce.num(l.get("dealerMarginNetExGst") if l.get("dealerMarginNetExGst") is not None
+                            else de.get("dealerMarginNetExGst"))
+            scheme = ce.num(l.get("dealerSchemeRetained") if l.get("dealerSchemeRetained") is not None
+                            else de.get("dealerSchemeRetained"))
+            if lid in ins_by_lead:
+                ins = ins_by_lead[lid]
+            else:
+                ins = ce.num(l.get("dealerInsuranceIncome") if l.get("dealerInsuranceIncome") is not None
+                             else de.get("dealerInsuranceIncome"))
+            extra = ce.num(l.get("extraDealerIncomeTotal") if l.get("extraDealerIncomeTotal") is not None
+                           else de.get("extraDealerIncomeTotal"))
+            funded = ce.num(l.get("dealerFundedBenefit") if l.get("dealerFundedBenefit") is not None
+                            else de.get("dealerFundedBenefit"))
+            try:
+                buy = await chassis_cost.earnings_buy_fields(
+                    db, l, stamps=stamps, config=cost_config, price_rows=price_rows)
+            except Exception:
+                logging.exception("dealer earnings buy fields failed for %s", lid)
+                buy = {}
+            buy_adv = ce.num(buy.get("oemBuyAdvantage") if buy.get("oemBuyAdvantage") is not None
+                             else (l.get("oemBuyAdvantage") if l.get("oemBuyAdvantage") is not None
+                                   else de.get("oemBuyAdvantage")))
+            cost_ex = ce.num(buy.get("chassisCostEx") if buy.get("chassisCostEx") else (
+                l.get("chassisCostEx") if l.get("chassisCostEx") is not None else de.get("chassisCostEx")))
+            cost_basis = buy.get("chassisPriceBasis") or l.get("chassisPriceBasis") or de.get("chassisPriceBasis") or ""
+            total = ce.round2(margin + scheme + extra_retained + ins + extra + buy_adv - funded
+                              - wo["oemUnpayableScheme"])
+            rows.append({
+                "leadId": lid,
+                "customerName": l.get("customerName") or de.get("customerName"),
+                "model": l.get("interestedModel") or de.get("model"),
+                "variant": l.get("variant") or de.get("variant"),
+                "executive": l.get("executive") or de.get("executive"),
+                "currentStage": l.get("currentStatus") or de.get("currentStage"),
+                "dealerMarginNetExGst": margin,
+                "dealerSchemeRetained": scheme,
+                "dealerInsuranceIncome": ins,
+                "dealerFundedBenefit": funded,
+                "extraDealerIncomeTotal": extra,
+                "oemExtraSupportReceived": oem["oemExtraSupportReceived"],
+                "oemExtraSupportPassed": oem["oemExtraSupportPassed"],
+                "oemExtraSupportRetained": extra_retained,
+                "oemBuyAdvantage": buy_adv,
+                "chassisCostEx": cost_ex,
+                "chassisPriceBasis": cost_basis,
+                "soldDate": chassis_cost.dealer_earnings_date(l),
+                "oemUnpayableWriteOff": wo["oemUnpayableWriteOff"],
+                "totalDealerEarnings": total,
+                "dealerTotalEarnings": total,
+                "bookingDate": l.get("bookingDate") or de.get("bookingDate") or "",
+                "deliveryDate": l.get("deliveryDate") or de.get("deliveryDate") or "",
+            })
         except Exception:
-            buy = {}
-        buy_adv = ce.num(buy.get("oemBuyAdvantage") if buy.get("oemBuyAdvantage") is not None
-                         else (l.get("oemBuyAdvantage") if l.get("oemBuyAdvantage") is not None
-                               else de.get("oemBuyAdvantage")))
-        cost_ex = ce.num(buy.get("chassisCostEx") if buy.get("chassisCostEx") else (
-            l.get("chassisCostEx") if l.get("chassisCostEx") is not None else de.get("chassisCostEx")))
-        cost_basis = buy.get("chassisPriceBasis") or l.get("chassisPriceBasis") or de.get("chassisPriceBasis") or ""
-        total = ce.round2(margin + scheme + extra_retained + ins + extra + buy_adv - funded
-                          - wo["oemUnpayableScheme"])
-        rows.append({
-            "leadId": lid,
-            "customerName": l.get("customerName") or de.get("customerName"),
-            "model": l.get("interestedModel") or de.get("model"),
-            "variant": l.get("variant") or de.get("variant"),
-            "executive": l.get("executive") or de.get("executive"),
-            "currentStage": l.get("currentStatus") or de.get("currentStage"),
-            "dealerMarginNetExGst": margin,
-            "dealerSchemeRetained": scheme,
-            "dealerInsuranceIncome": ins,
-            "dealerFundedBenefit": funded,
-            "extraDealerIncomeTotal": extra,
-            "oemExtraSupportReceived": oem["oemExtraSupportReceived"],
-            "oemExtraSupportPassed": oem["oemExtraSupportPassed"],
-            "oemExtraSupportRetained": extra_retained,
-            "oemBuyAdvantage": buy_adv,
-            "chassisCostEx": cost_ex,
-            "chassisPriceBasis": cost_basis,
-            "soldDate": chassis_cost.dealer_earnings_date(l),
-            "oemUnpayableWriteOff": wo["oemUnpayableWriteOff"],
-            "totalDealerEarnings": total,
-            "dealerTotalEarnings": total,
-            "bookingDate": l.get("bookingDate") or de.get("bookingDate") or "",
-            "deliveryDate": l.get("deliveryDate") or de.get("deliveryDate") or "",
-        })
+            logging.exception("dealer earnings row failed for %s", lid)
     rows.sort(key=lambda r: (r.get("customerName") or "").lower())
     rows = _rows_in_period(rows, _parse_period(month, year),
                           lambda r: r.get("soldDate") or r.get("deliveryDate") or r.get("bookingDate"))

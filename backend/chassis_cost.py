@@ -200,12 +200,8 @@ def buy_advantage(*, cost_ex: float, list_ex: float, price_basis: str = "") -> f
     return ce.round2(max(0.0, lst - cost))
 
 
-async def list_ex_for_sku(db, model: str = "", variant: str = "") -> float:
-    """Current Price Master Ex for model/variant (live list).
-
-    Match is case-insensitive and catalog-canonical so a converted billed
-    body (PV → FB, FB → DV220, …) reads that body's list, not a sibling.
-    """
+def list_ex_from_rows(price_rows, model: str = "", variant: str = "") -> float:
+    """Price Master Ex from rows already loaded. Same match as list_ex_for_sku."""
     model, variant = canonical_sku(model, variant)
     model = (model or "").strip()
     variant = (variant or "").strip()
@@ -214,7 +210,7 @@ async def list_ex_for_sku(db, model: str = "", variant: str = "") -> float:
     model_l = model.lower()
     variant_l = variant.lower()
     fallback = 0.0
-    async for row in db.price_master.find({}):
+    for row in price_rows or []:
         if str(row.get("status") or "active").lower() == "inactive":
             continue
         row_model, row_variant = canonical_sku(row.get("model"), row.get("variant"))
@@ -228,16 +224,32 @@ async def list_ex_for_sku(db, model: str = "", variant: str = "") -> float:
     return fallback if not variant_l else 0.0
 
 
+async def list_ex_for_sku(db, model: str = "", variant: str = "",
+                          price_rows: Optional[list] = None) -> float:
+    """Current Price Master Ex for model/variant (live list).
+
+    Match is case-insensitive and catalog-canonical so a converted billed
+    body (PV → FB, FB → DV220, …) reads that body's list, not a sibling.
+    Pass price_rows when the caller already loaded Price Master once.
+    """
+    if price_rows is None:
+        price_rows = await db.price_master.find({}).to_list(2000)
+    return list_ex_from_rows(price_rows, model, variant)
+
+
 async def resolve_cost_for_basis(db, config: dict, *, model: str, variant: str,
-                                 basis: str, fallback_ex: float = 0.0) -> float:
+                                 basis: str, fallback_ex: float = 0.0,
+                                 price_rows: Optional[list] = None) -> float:
     rate = rate_for(config, model, variant)
     if basis == BASIS_OLD:
         if rate and _num(rate.get("oldEx")) > 0:
             return _num(rate["oldEx"])
-        return _num(fallback_ex) if _num(fallback_ex) > 0 else await list_ex_for_sku(db, model, variant)
+        if _num(fallback_ex) > 0:
+            return _num(fallback_ex)
+        return await list_ex_for_sku(db, model, variant, price_rows=price_rows)
     if rate and _num(rate.get("newEx")) > 0:
         return _num(rate["newEx"])
-    live = await list_ex_for_sku(db, model, variant)
+    live = await list_ex_for_sku(db, model, variant, price_rows=price_rows)
     return live if live > 0 else _num(fallback_ex)
 
 
@@ -578,7 +590,8 @@ def _lead_chassis_list(lead: dict) -> list:
 
 
 async def _cost_for_billed_sku(db, stamp: Optional[dict], model: str, variant: str,
-                               config: Optional[dict] = None) -> tuple:
+                               config: Optional[dict] = None,
+                               price_rows: Optional[list] = None) -> tuple:
     """Locked basis stays; cost follows the billed body when that SKU has a rate."""
     stamp = stamp or {}
     basis = str(stamp.get("priceBasis") or "").strip().lower()
@@ -588,19 +601,23 @@ async def _cost_for_billed_sku(db, stamp: Optional[dict], model: str, variant: s
     if basis and (stamp_variant or "").lower() != (variant or "").lower():
         cfg = config if config is not None else await get_config(db)
         billed = await resolve_cost_for_basis(
-            db, cfg, model=model, variant=variant, basis=basis, fallback_ex=0.0)
+            db, cfg, model=model, variant=variant, basis=basis, fallback_ex=0.0,
+            price_rows=price_rows)
         if billed > 0:
             cost = billed
     return cost, basis
 
 
 async def earnings_buy_fields(db, lead: dict, *, stamps: Optional[dict] = None,
-                              config: Optional[dict] = None) -> dict:
+                              config: Optional[dict] = None,
+                              price_rows: Optional[list] = None) -> dict:
     """Buy advantage for one lead from locked chassis cost vs current billed list."""
     lead = lead or {}
     cfg = config if config is not None else await get_config(db)
     chassis = _lead_chassis_list(lead)
     by = stamps if stamps is not None else await stamps_by_chassis(db, chassis)
+    if price_rows is None:
+        price_rows = await db.price_master.find({}).to_list(2000)
     units = [u for u in (lead.get("units") or []) if isinstance(u, dict)]
     pack = len(units) > 1 or bool(lead.get("sameOrderMultiUnit"))
     advantage = 0.0
@@ -612,7 +629,8 @@ async def earnings_buy_fields(db, lead: dict, *, stamps: Optional[dict] = None,
             stamp = by.get(ch) if ch else None
             model = u.get("model") or lead.get("interestedModel") or ""
             variant = u.get("variant") or lead.get("variant") or ""
-            cost, basis = await _cost_for_billed_sku(db, stamp, model, variant, cfg)
+            cost, basis = await _cost_for_billed_sku(
+                db, stamp, model, variant, cfg, price_rows=price_rows)
             if cost <= 0:
                 cost = _num(u.get("chassisCostEx") or (lead.get("chassisCostEx") if i == 0 else 0))
                 basis = basis or str(u.get("chassisPriceBasis") or lead.get("chassisPriceBasis") or "")
@@ -620,7 +638,7 @@ async def earnings_buy_fields(db, lead: dict, *, stamps: Optional[dict] = None,
                 header_cost, header_basis = cost, basis
             if cost <= 0:
                 continue
-            lst = await list_ex_for_sku(db, model, variant)
+            lst = await list_ex_for_sku(db, model, variant, price_rows=price_rows)
             if lst <= 0:
                 lst = _num(u.get("exShowroom") or lead.get("exShowroom"))
             advantage = ce.round2(advantage + buy_advantage(
@@ -635,13 +653,14 @@ async def earnings_buy_fields(db, lead: dict, *, stamps: Optional[dict] = None,
         if units and not variant:
             variant = units[0].get("variant") or ""
             model = units[0].get("model") or model
-        cost, basis = await _cost_for_billed_sku(db, stamp, model, variant, cfg)
+        cost, basis = await _cost_for_billed_sku(
+            db, stamp, model, variant, cfg, price_rows=price_rows)
         if cost <= 0:
             cost = _num(lead.get("chassisCostEx"))
             basis = basis or str(lead.get("chassisPriceBasis") or "")
         header_cost, header_basis = cost, basis
         if cost > 0:
-            lst = await list_ex_for_sku(db, model, variant)
+            lst = await list_ex_for_sku(db, model, variant, price_rows=price_rows)
             if lst <= 0:
                 lst = _num(lead.get("exShowroom"))
             advantage = buy_advantage(cost_ex=cost, list_ex=lst, price_basis=basis)

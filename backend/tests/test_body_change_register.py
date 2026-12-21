@@ -103,9 +103,10 @@ async def test_register_lists_customer_body_change_and_skips_discount(client):
     assert row["bodyChange"] == "FB → DV220"
     assert row["invoiceAmount"] == 855000
     assert row["leadId"] == "LD-SHIV-DV"
-    # Register load records the Sold body. It does not reprice the CRM file.
+    # Register load records the Sold body and moves a live CRM file onto it.
     lead = await server.db.leads.find_one({"leadId": "LD-SHIV-DV"})
-    assert lead["variant"] == "Maxx (FB)"
+    assert lead["variant"] == "Maxx (DV220)"
+    assert row["crmVariant"] == "Maxx (DV220)"
 
     sold = await server.db.oem_sold.find_one({"chassis": "MD9EVDAD26L217086"})
     assert sold["customerBilledVariant"] == "Maxx (DV220)"
@@ -113,6 +114,67 @@ async def test_register_lists_customer_body_change_and_skips_discount(client):
 
     kept = await oem_sync.list_body_change_register(server.db)
     assert all(r["chassis"] != "MD9KEEPFB0001" for r in kept)
+
+
+@pytest.mark.asyncio
+async def test_register_all_includes_october_conversion_and_skips_august_discount(client):
+    await server.db.oem_sold.insert_many([
+        {
+            "chassis": "MD9OCTDV01",
+            "invoiceNumber": "AF-OCT-DV",
+            "customerName": "October DV",
+            "soldDate": "2026-10-16",
+            "model": "Turbo Max",
+            "variant": "Maxx (FB)",
+            "bodyType": "FB",
+            "oemSkuKey": "turbo.maxx.fb",
+            "updatedLoadBody": "FB",
+            "exShowroom": 775000,
+        },
+        {
+            "chassis": "MD9AUGKEEP",
+            "invoiceNumber": "AF-AUG-KEEP",
+            "customerName": "August discount",
+            "soldDate": "2026-08-20",
+            "model": "Turbo Max",
+            "variant": "Maxx (PV)",
+            "bodyType": "PV",
+            "oemSkuKey": "turbo.maxx.pv",
+            "updatedLoadBody": "PV",
+            "exShowroom": 749000,
+        },
+        {
+            "chassis": "MD9JUNKEEP",
+            "invoiceNumber": "AF-JUN-KEEP",
+            "customerName": "June PV",
+            "soldDate": "2026-06-12",
+            "model": "Turbo Max",
+            "variant": "Maxx (PV)",
+            "bodyType": "PV",
+            "oemSkuKey": "turbo.maxx.pv",
+            "updatedLoadBody": "PV",
+            "exShowroom": 760000,
+        },
+    ])
+    await server.db.oem_invoices.insert_many([
+        {"invoiceNumber": "AF-OCT-DV", "chassis": "MD9OCTDV01",
+         "amount": 824999, "invoiceStatus": "CREATED", "soldDate": "2026-10-16"},
+        {"invoiceNumber": "AF-AUG-KEEP", "chassis": "MD9AUGKEEP",
+         "amount": 766970, "invoiceStatus": "CREATED", "soldDate": "2026-08-20"},
+        {"invoiceNumber": "AF-JUN-KEEP", "chassis": "MD9JUNKEEP",
+         "amount": 760000, "invoiceStatus": "CREATED", "soldDate": "2026-06-12"},
+    ])
+    listed = await client.get("/api/body-change-register")
+    assert listed.status_code == 200, listed.text
+    rows = listed.json()["rows"]
+    assert [r["chassis"] for r in rows] == ["MD9OCTDV01"]
+    assert rows[0]["companyVariant"] == "Maxx (FB)"
+    assert rows[0]["customerVariant"] == "Maxx (DV220)"
+    assert rows[0]["invoiceAmount"] == 824999
+    kept_aug = await server.db.oem_sold.find_one({"chassis": "MD9AUGKEEP"})
+    kept_jun = await server.db.oem_sold.find_one({"chassis": "MD9JUNKEEP"})
+    assert not kept_aug.get("customerBilledVariant")
+    assert not kept_jun.get("customerBilledVariant")
 
 
 @pytest.mark.asyncio
