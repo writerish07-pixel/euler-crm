@@ -21422,13 +21422,8 @@ async def list_dealer_earnings(month: Optional[str] = None, year: Optional[str] 
             (delivery expected; MIS overwrites) + extras − dealer-funded
             benefit − unpayable OEM.
     """
-    try:
-        await oem_sync.reconcile_customer_billed_bodies(db)
-        await oem_sync.adopt_customer_billed_bodies_on_leads(
-            db, on_body_adopted=_reprice_after_sold_body,
-            on_variants_corrected=_reprice_exact_variant_units)
-    except Exception:
-        logging.exception("dealer earnings could not adopt customer-billed bodies")
+    # Body adoption reprices leads. Doing that on this GET held the register
+    # past the browser timeout, and the page then showed no rows.
     try:
         for lid in await chassis_cost.refresh_after_oem_sync(db):
             # Keep stored earnings in step with stamps; GET still live-computes below.
