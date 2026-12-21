@@ -273,16 +273,21 @@ export default function Inventory() {
             <Button data-testid="cost-save-cfg" disabled={busy} variant="secondary" onClick={async () => {
               setBusy(true);
               try {
+                const nextRate = {
+                  model: rateModel || "Turbo Max",
+                  variant: rateVariant || "",
+                  oldEx: Number(oldExInput) || 0,
+                  newEx: Number(newExInput) || 0,
+                };
+                const kept = (costCfg?.rates || []).filter((r) => (
+                  String(r.model || "").trim().toLowerCase() !== String(nextRate.model).trim().toLowerCase()
+                  || String(r.variant || "").trim().toLowerCase() !== String(nextRate.variant).trim().toLowerCase()
+                ));
                 const cfg = await put("/chassis-cost", {
                   hikeDate: costCfg?.hikeDate || new Date().toISOString().slice(0, 10),
                   oldRateUnitsLeft: Number(quotaInput) || 0,
                   active: true,
-                  rates: [{
-                    model: rateModel || "Turbo Max",
-                    variant: rateVariant || "",
-                    oldEx: Number(oldExInput) || 0,
-                    newEx: Number(newExInput) || 0,
-                  }],
+                  rates: [...kept, nextRate],
                 });
                 setCostCfg(cfg);
                 toast.success(`Saved · ${cfg.oldRateUnitsLeft} old-rate units left`);

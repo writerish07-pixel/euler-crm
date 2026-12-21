@@ -918,7 +918,18 @@ def sku_for_sold_vehicle(vehicle, oem_by_id=None):
     if oem_by_id and mid:
         oem_full = oem_by_id.get(mid)
     sku_id = cat.sku_for_oem_row(oem_full) if oem_full else None
-    return sku_stub or sku_id
+    sku = sku_stub or sku_id
+    if not sku:
+        sku = cat.resolve_sku(
+            vehicle_model(vehicle) or (oem_full or {}).get("model"),
+            vehicle_variant(vehicle) or (oem_full or {}).get("variant"),
+        )
+    updated = (
+        vehicle.get("updated_load_body") or vehicle.get("updatedLoadBody")
+        or vehicle.get("load_body_assembly") or ""
+    )
+    converted = _converted_body_sku(sku, updated) if sku and updated else None
+    return converted or sku
 
 
 def vehicle_invoice(row):
@@ -1871,9 +1882,23 @@ def _fields_from_sku(sku):
     }
 
 
+def _body_token_in_text(text):
+    """Body class named inside a SAP / registered product string."""
+    s = str(text or "").upper().replace(" ", "")
+    if not s:
+        return ""
+    for token in ("DV330", "DV260", "DV220", "DV200", "DV170", "DV120",
+                  "FB170", "FB120", "TIPPER", "HD", "FB", "PV"):
+        if token in s:
+            return "PV" if token == "PV" else cat.body_class(token)
+    return ""
+
+
 def _converted_body_sku(base_sku, load_body):
     """Same OEM family, different load body (FB↔DV, PV, HD, tipper, …)."""
     want = cat.body_class(load_body)
+    if want in ("STANDARD", ""):
+        want = _body_token_in_text(load_body)
     if not base_sku or not want or want in ("STANDARD", "") or want == base_sku.body_class:
         return None
     return next(
@@ -1898,12 +1923,14 @@ def sold_body_fields(row):
     key_sku = next((s for s in cat.CATALOG if s.key == key), None) if key else None
     pair_sku = cat.resolve_sku(row.get("model"), row.get("variant"))
     base = stub_sku or key_sku or pair_sku
-    load = (
+    # Billed body is the updated load body (PV→FB, FB→PV, FB→DV, PV→DV).
+    # Do not fall back to the yard load body: that would undo a billed SKU
+    # when Coulson omitted updated_load_body on a later pull.
+    updated = (
         row.get("updatedLoadBody") or row.get("updated_load_body")
-        or row.get("load_body_assembly") or row.get("loadBody")
-        or row.get("load_body") or ""
+        or row.get("load_body_assembly") or ""
     )
-    converted = _converted_body_sku(base, load)
+    converted = _converted_body_sku(base, updated) if updated else None
     return _fields_from_sku(converted or stub_sku or key_sku or pair_sku)
 
 
@@ -1924,6 +1951,13 @@ def available_body_fields(row):
         if sku:
             return _fields_from_sku(sku)
     load = str(row.get("loadBody") or row.get("load_body") or "").strip()
+    if not load:
+        sap_body = _body_token_in_text(
+            row.get("sapProductName") or row.get("sap_product_name") or "")
+        billed = sold_body_fields(row) or {}
+        billed_body = str(billed.get("bodyType") or "").strip().upper()
+        if sap_body and billed_body and sap_body != billed_body:
+            load = sap_body
     if load:
         base = (
             cat.resolve_sku(row.get("model"), row.get("variant"))

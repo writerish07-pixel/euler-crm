@@ -155,3 +155,90 @@ async def test_recompute_adds_buy_advantage_without_changing_cx_demand(client):
     row = next(r for r in earn.json()["rows"] if r["leadId"] == "LD-COST-EARN")
     assert ce.num(row.get("oemBuyAdvantage")) == 100000
     assert row.get("chassisPriceBasis") == "old"
+
+
+@pytest.mark.asyncio
+async def test_rate_for_does_not_reuse_another_variant():
+    cfg = {"rates": [{
+        "model": "Turbo Max", "variant": "Maxx (PV)",
+        "oldEx": 800000, "newEx": 900000, "key": chassis_cost.sku_key("Turbo Max", "Maxx (PV)"),
+    }]}
+    assert chassis_cost.rate_for(cfg, "Turbo Max", "Maxx (PV)")["oldEx"] == 800000
+    assert chassis_cost.rate_for(cfg, "Turbo Max", "Maxx (FB)") is None
+
+
+@pytest.mark.asyncio
+async def test_sold_this_month_shows_buy_advantage_when_booked_earlier(client):
+    """Dealer Earnings This month follows the OEM bill, not the old booking month."""
+    await server.db.price_master.insert_one({
+        "priceId": "PM-COST-FB", "model": "Turbo Max", "variant": "Maxx (FB)",
+        "exShowroom": 790000, "status": "active",
+    })
+    await client.put("/api/chassis-cost", json={
+        "hikeDate": "2026-12-01",
+        "oldRateUnitsLeft": 0,
+        "active": True,
+        "rates": [
+            {"model": "Turbo Max", "variant": "Maxx (PV)", "oldEx": 800000, "newEx": 900000},
+            {"model": "Turbo Max", "variant": "Maxx (FB)", "oldEx": 740000, "newEx": 790000},
+        ],
+    })
+    await server.db.oem_sold.insert_one({
+        "chassis": "CH-SOLD-DEC-1", "model": "Turbo Max", "variant": "Maxx (FB)",
+        "soldDate": "2026-12-18", "exShowroom": 790000,
+        "loadBody": "PV", "updatedLoadBody": "FB",
+    })
+    await server.db.leads.insert_one({
+        "leadId": "LD-COST-SOLD-DEC", "customerName": "Sold December",
+        "interestedModel": "Turbo Max", "variant": "Maxx (FB)",
+        "chassisNumber": "CH-SOLD-DEC-1", "exShowroom": 790000,
+        "soldDate": "2026-12-18", "bookingDate": "2026-09-01",
+        "accountStatus": "Active", "currentStatus": "Delivered",
+        "cxDemand": 760000, "budget": 760000, "useDealPrice": True,
+        "customerPayable": 760000,
+    })
+    stamped = await chassis_cost.ensure_hike_month_sold_old(server.db)
+    assert stamped["stamped"] >= 1
+    lead = await server.db.leads.find_one({"leadId": "LD-COST-SOLD-DEC"})
+    assert lead.get("chassisPriceBasis") == "old"
+    assert ce.num(lead.get("chassisCostEx")) == 740000
+
+    earn = await client.get("/api/dealer-earnings", params={"month": "2026-12"})
+    assert earn.status_code == 200, earn.text
+    row = next(r for r in earn.json()["rows"] if r["leadId"] == "LD-COST-SOLD-DEC")
+    # Billed FB list 790k − FB old cost 740k. Booking in September must not hide it.
+    assert ce.num(row.get("oemBuyAdvantage")) == 50000
+    assert row.get("chassisPriceBasis") == "old"
+
+
+@pytest.mark.asyncio
+async def test_converted_pv_to_fb_uses_billed_body_cost(client):
+    await server.db.price_master.insert_many([
+        {"priceId": "PM-COST-FB2", "model": "turbo max", "variant": "maxx (fb)",
+         "exShowroom": 790000, "status": "active"},
+    ])
+    await client.put("/api/chassis-cost", json={
+        "hikeDate": "2026-12-01",
+        "active": True,
+        "rates": [
+            {"model": "Turbo Max", "variant": "Maxx (PV)", "oldEx": 800000, "newEx": 900000},
+            {"model": "Turbo Max", "variant": "Maxx (FB)", "oldEx": 740000, "newEx": 790000},
+        ],
+    })
+    await chassis_cost.upsert_stamp(
+        server.db, chassis="CH-PV-FB", cost_ex=800000, price_basis="old",
+        source="yard_sync", model="Turbo Max", variant="Maxx (PV)")
+    await server.db.leads.insert_one({
+        "leadId": "LD-COST-PVFB", "customerName": "Converted FB",
+        "interestedModel": "Turbo Max", "variant": "Maxx (FB)",
+        "chassisNumber": "CH-PV-FB", "exShowroom": 790000,
+        "soldDate": "2026-12-10", "bookingDate": "2026-12-02",
+        "accountStatus": "Active", "currentStatus": "Booked",
+        "cxDemand": 760000, "budget": 760000, "useDealPrice": True,
+        "customerPayable": 760000, "priceStructureSaved": True,
+    })
+    await server.recompute_lead("LD-COST-PVFB")
+    lead = await server.db.leads.find_one({"leadId": "LD-COST-PVFB"})
+    assert ce.num(lead.get("cxDemand")) == 760000
+    assert ce.num(lead.get("oemBuyAdvantage")) == 50000
+    assert ce.num(lead.get("chassisCostEx")) == 740000

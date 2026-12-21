@@ -806,6 +806,88 @@ def test_available_and_billed_body_any_conversion():
     assert billed["variant"] == "Maxx (PV)" and billed["bodyType"] == "PV"
     assert avail["variant"] == "Maxx (FB)" and avail["bodyType"] == "FB"
 
+    pv_fb = {
+        "model": "Turbo Max", "variant": "Maxx (PV)", "oemSkuKey": "turbo.maxx.pv",
+        "loadBody": "PV", "updatedLoadBody": "FB",
+    }
+    billed = oem_sync.sold_body_fields(pv_fb)
+    avail = oem_sync.available_body_fields(pv_fb)
+    assert billed["variant"] == "Maxx (FB)" and billed["bodyType"] == "FB"
+    assert avail["variant"] == "Maxx (PV)" and avail["bodyType"] == "PV"
+
+    pv_dv = {
+        "model": "Turbo Max", "variant": "Maxx (PV)", "oemSkuKey": "turbo.maxx.pv",
+        "loadBody": "PV", "updatedLoadBody": "DV220",
+    }
+    billed = oem_sync.sold_body_fields(pv_dv)
+    assert billed["variant"] == "Maxx (DV220)" and billed["bodyType"] == "DV220"
+
+
+def test_fill_lead_skus_pv_fb_and_dv_conversions():
+    cases = (
+        ("Maxx (PV)", "PV", "FB", "Maxx (FB)"),
+        ("Maxx (FB)", "FB", "PV", "Maxx (PV)"),
+        ("Maxx (FB)", "FB", "DV220", "Maxx (DV220)"),
+        ("Maxx (PV)", "PV", "DV220", "Maxx (DV220)"),
+    )
+    for booked, built, billed_body, want in cases:
+        lead = {
+            "interestedModel": "Turbo Max", "variant": booked,
+            "chassisNumber": "MD9CONV01",
+            "currentStatus": "Booked",
+        }
+        sold = [{
+            "chassis": "MD9CONV01", "model": "Turbo Max", "variant": booked,
+            "loadBody": built, "updatedLoadBody": billed_body,
+        }]
+        patch = oem_sync.fill_lead_skus(lead, sold)
+        assert patch["variant"] == want, (booked, built, billed_body, patch)
+        assert patch.get("oemBilledVariant") == want
+
+
+def test_sold_body_keeps_billed_sku_when_updated_body_missing():
+    """Yard load body must not rewrite a chassis already mapped to the billed SKU."""
+    row = {
+        "model": "Turbo Max", "variant": "Maxx (FB)", "oemSkuKey": "turbo.maxx.fb",
+        "loadBody": "PV", "updatedLoadBody": "",
+    }
+    fields = oem_sync.sold_body_fields(row)
+    assert fields["variant"] == "Maxx (FB)"
+
+
+def test_sku_for_sold_vehicle_pv_to_fb_and_fb_to_pv():
+    oem_by_id = {
+        "oem-maxx-pv": {
+            "id": "oem-maxx-pv", "model": "Turbo", "variant": "Range Maxx",
+            "load_body": "PV", "sap_product_name": "TURBO RANGEMAXX PV",
+        },
+        "oem-maxx-fb": {
+            "id": "oem-maxx-fb", "model": "Turbo", "variant": "Range Maxx",
+            "load_body": "FB", "sap_product_name": "TURBO RANGEMAXX FB",
+        },
+    }
+    pv_fb = oem_sync.sku_for_sold_vehicle({
+        "model": "Turbo", "variant": "Range Maxx",
+        "load_body": "PV", "updated_load_body": "FB",
+        "sap_vehicle_model_id": "oem-maxx-pv",
+        "sap_product_name": "TURBO RANGEMAXX PV",
+    }, oem_by_id)
+    assert pv_fb and pv_fb.key == "turbo.maxx.fb"
+    fb_pv = oem_sync.sku_for_sold_vehicle({
+        "model": "Turbo", "variant": "Range Maxx",
+        "load_body": "FB", "updated_load_body": "PV",
+        "sap_vehicle_model_id": "oem-maxx-fb",
+        "sap_product_name": "TURBO RANGEMAXX FB",
+    }, oem_by_id)
+    assert fb_pv and fb_pv.key == "turbo.maxx.pv"
+    pv_dv = oem_sync.sku_for_sold_vehicle({
+        "model": "Turbo", "variant": "Range Maxx",
+        "load_body": "PV", "updated_load_body": "DV220",
+        "sap_vehicle_model_id": "oem-maxx-pv",
+        "sap_product_name": "TURBO RANGEMAXX PV",
+    }, oem_by_id)
+    assert pv_dv and pv_dv.key == "turbo.maxx.dv220"
+
 
 def test_fill_pack_stamps_available_when_unit_already_billed_dv():
     lead = {
