@@ -1730,6 +1730,10 @@ async def recompute_lead(lead_id):
     lead = await db.leads.find_one({"leadId": lead_id})
     if not lead:
         return None
+    try:
+        lead = await chassis_cost.hydrate_lead_cost(db, lead)
+    except Exception:
+        logging.exception("chassis cost hydrate failed for %s", lead_id)
     if oem_sync.is_same_order_pack(lead):
         lead, _hydrated = await _hydrate_pack_unit_prices(lead)
         # Variant label already DV but Ex still FB (or any other list) —
@@ -1851,32 +1855,18 @@ async def recompute_lead(lead_id):
     extra_from_cx = 0.0
     if derived_pass and derived_pass.get("applied"):
         extra_from_cx = ce.round2(ce.num(derived_pass.get("extraFromCustomer")))
-    # Per-chassis old/new cost lock → buy-side advantage vs current list.
+    # Per-chassis old/new cost lock → buy-side advantage vs current billed list.
     # Cx Demand / deals are never rewritten here.
-    _oem_buy_adv = 0.0
-    _chassis_cost = ce.num(lead.get("chassisCostEx"))
-    _chassis_basis = str(lead.get("chassisPriceBasis") or "").strip().lower()
-    if oem_sync.is_same_order_pack(lead):
-        for _u in (lead.get("units") or []):
-            if not isinstance(_u, dict):
-                continue
-            _ucost = ce.num(_u.get("chassisCostEx"))
-            if _ucost <= 0:
-                continue
-            _ulist = await chassis_cost.list_ex_for_sku(
-                db, _u.get("model") or lead.get("interestedModel") or "",
-                _u.get("variant") or lead.get("variant") or "")
-            if _ulist <= 0:
-                _ulist = ce.num(_u.get("exShowroom") or lead.get("exShowroom"))
-            _oem_buy_adv = ce.round2(_oem_buy_adv + chassis_cost.buy_advantage(
-                cost_ex=_ucost, list_ex=_ulist, price_basis=_u.get("chassisPriceBasis") or ""))
-    elif _chassis_cost > 0:
-        _list_ex = await chassis_cost.list_ex_for_sku(
-            db, lead.get("interestedModel") or "", lead.get("variant") or "")
-        if _list_ex <= 0:
-            _list_ex = ce.num(lead.get("exShowroom"))
-        _oem_buy_adv = chassis_cost.buy_advantage(
-            cost_ex=_chassis_cost, list_ex=_list_ex, price_basis=_chassis_basis)
+    try:
+        _buy = await chassis_cost.earnings_buy_fields(db, lead)
+    except Exception:
+        logging.exception("buy advantage failed for %s", lead_id)
+        _buy = {
+            "oemBuyAdvantage": 0.0,
+            "chassisCostEx": ce.num(lead.get("chassisCostEx")),
+            "chassisPriceBasis": str(lead.get("chassisPriceBasis") or ""),
+        }
+    _oem_buy_adv = ce.num(_buy.get("oemBuyAdvantage"))
     actual_gvc = ce.num(totals.get("grossVehicleCost"))
     # A booked deal keeps its gross when RTO or insurance comes in cheaper.
     # Additional already moved against the actual charges.
@@ -1933,6 +1923,8 @@ async def recompute_lead(lead_id):
         # _oem_extra_earn. OEM claim receivables still never enter this total.
         # oemBuyAdvantage: chassis locked below current list (old-rate stock / advance).
         "oemBuyAdvantage": _oem_buy_adv,
+        "chassisCostEx": ce.num(_buy.get("chassisCostEx")),
+        "chassisPriceBasis": _buy.get("chassisPriceBasis") or "",
         "dealerTotalEarnings": ce.round2(
             margin["marginNetExGst"] + income["retainedIncomeTotal"] + _oem_extra_earn
             + extra_income + _dealer_ins_income + extra_from_cx + _oem_buy_adv
@@ -16900,6 +16892,16 @@ async def coulson_sync(act=Depends(actor)):
         logging.exception("OEM billing auto-create after Coulson sync failed")
         result["oemBillingCreated"] = 0
         result["oemBillingLeadIds"] = []
+    try:
+        cost_ids = await chassis_cost.refresh_after_oem_sync(db)
+        cost_n = 0
+        for lid in cost_ids:
+            await recompute_lead(lid)
+            cost_n += 1
+        result["chassisCostRecomputed"] = cost_n
+    except Exception:
+        logging.exception("chassis cost refresh after Coulson sync failed")
+        result["chassisCostRecomputed"] = 0
     # Don't leak price-id lists or credential source internals to the client more than needed.
     result.pop("changedPriceIds", None)
     await write_audit(act, "sync", "coulson", new={"ok": result.get("ok"),
@@ -17106,15 +17108,17 @@ async def chassis_cost_bulk_mark_old(user=Depends(current_user)):
     result = await chassis_cost.bulk_mark_old(
         db, user=user.get("email") or user.get("name") or "")
     # Refresh earnings for patched leads (Cx Demand untouched).
-    lead_ids = []
-    async for lead in db.leads.find({"chassisPriceBasis": "old"}, {"leadId": 1}):
-        if lead.get("leadId"):
-            lead_ids.append(lead["leadId"])
+    lead_ids = list(result.get("leadIds") or [])
+    if not lead_ids:
+        async for lead in db.leads.find({"chassisPriceBasis": "old"}, {"leadId": 1}):
+            if lead.get("leadId"):
+                lead_ids.append(lead["leadId"])
     recomputed = 0
-    for lid in lead_ids[:500]:
+    for lid in lead_ids:
         await recompute_lead(lid)
         recomputed += 1
     result["earningsRecomputed"] = recomputed
+    result.pop("leadIds", None)
     return result
 
 
@@ -21411,6 +21415,14 @@ async def list_dealer_earnings(month: Optional[str] = None, year: Optional[str] 
             (delivery expected; MIS overwrites) + extras − dealer-funded
             benefit − unpayable OEM.
     """
+    try:
+        for lid in await chassis_cost.refresh_after_oem_sync(db):
+            # Keep stored earnings in step with stamps; GET still live-computes below.
+            lead = await db.leads.find_one({"leadId": lid}, {"oemBuyAdvantage": 1, "chassisCostEx": 1})
+            if lead and (ce.num(lead.get("chassisCostEx")) <= 0 or lead.get("oemBuyAdvantage") is None):
+                await recompute_lead(lid)
+    except Exception:
+        logging.exception("chassis cost refresh before dealer earnings failed")
     leads = await _commercial_leads()
     # Fallback extras from dealer_earnings docs when lead mirror is thin.
     de_by = {r.get("leadId"): r for r in await db.dealer_earnings.find().to_list(None)}
@@ -21443,8 +21455,16 @@ async def list_dealer_earnings(month: Optional[str] = None, year: Optional[str] 
                        else de.get("extraDealerIncomeTotal"))
         funded = ce.num(l.get("dealerFundedBenefit") if l.get("dealerFundedBenefit") is not None
                         else de.get("dealerFundedBenefit"))
-        buy_adv = ce.num(l.get("oemBuyAdvantage") if l.get("oemBuyAdvantage") is not None
-                         else de.get("oemBuyAdvantage"))
+        try:
+            buy = await chassis_cost.earnings_buy_fields(db, l)
+        except Exception:
+            buy = {}
+        buy_adv = ce.num(buy.get("oemBuyAdvantage") if buy.get("oemBuyAdvantage") is not None
+                         else (l.get("oemBuyAdvantage") if l.get("oemBuyAdvantage") is not None
+                               else de.get("oemBuyAdvantage")))
+        cost_ex = ce.num(buy.get("chassisCostEx") if buy.get("chassisCostEx") else (
+            l.get("chassisCostEx") if l.get("chassisCostEx") is not None else de.get("chassisCostEx")))
+        cost_basis = buy.get("chassisPriceBasis") or l.get("chassisPriceBasis") or de.get("chassisPriceBasis") or ""
         total = ce.round2(margin + scheme + extra_retained + ins + extra + buy_adv - funded
                           - wo["oemUnpayableScheme"])
         rows.append({
@@ -21463,9 +21483,9 @@ async def list_dealer_earnings(month: Optional[str] = None, year: Optional[str] 
             "oemExtraSupportPassed": oem["oemExtraSupportPassed"],
             "oemExtraSupportRetained": extra_retained,
             "oemBuyAdvantage": buy_adv,
-            "chassisCostEx": ce.num(l.get("chassisCostEx") if l.get("chassisCostEx") is not None
-                                    else de.get("chassisCostEx")),
-            "chassisPriceBasis": l.get("chassisPriceBasis") or de.get("chassisPriceBasis") or "",
+            "chassisCostEx": cost_ex,
+            "chassisPriceBasis": cost_basis,
+            "soldDate": chassis_cost.dealer_earnings_date(l),
             "oemUnpayableWriteOff": wo["oemUnpayableWriteOff"],
             "totalDealerEarnings": total,
             "dealerTotalEarnings": total,
@@ -21474,7 +21494,7 @@ async def list_dealer_earnings(month: Optional[str] = None, year: Optional[str] 
         })
     rows.sort(key=lambda r: (r.get("customerName") or "").lower())
     rows = _rows_in_period(rows, _parse_period(month, year),
-                          lambda r: r.get("bookingDate") or r.get("deliveryDate"))
+                          lambda r: r.get("soldDate") or r.get("deliveryDate") or r.get("bookingDate"))
     total = ce.round2(sum(ce.num(r.get("totalDealerEarnings")) for r in rows))
     return {"rows": rows, "total": total}
 
@@ -23132,6 +23152,11 @@ async def _coulson_sync_loop():
                     await _reprice_after_oem(result.get("changedPriceIds"))
                 except Exception:
                     logging.exception("OEM reprice after scheduled sync failed")
+                try:
+                    for lid in await chassis_cost.refresh_after_oem_sync(db):
+                        await recompute_lead(lid)
+                except Exception:
+                    logging.exception("chassis cost refresh after scheduled sync failed")
         except Exception:
             logging.exception("Scheduled Coulson sync failed")
         # Claims ride the same 15-minute cadence but in their own try: a claim-side

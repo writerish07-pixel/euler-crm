@@ -40,6 +40,15 @@ def sku_key(model: str = "", variant: str = "") -> str:
     return f"{(model or '').strip().lower()}|{(variant or '').strip().lower()}"
 
 
+def canonical_sku(model: str = "", variant: str = "") -> tuple:
+    """Price Master / catalog names so Maxx (DV200) and turbo aliases match."""
+    try:
+        import oem_catalog as cat
+        return cat.canonical_model_variant(model, variant)
+    except Exception:
+        return str(model or "").strip(), str(variant or "").strip()
+
+
 def _num(v) -> float:
     return ce.round2(ce.num(v))
 
@@ -96,17 +105,18 @@ async def save_config(db, *, hike_date: str = "", old_rate_units_left=None,
 
 def rate_for(config: dict, model: str = "", variant: str = "") -> Optional[dict]:
     rates = config.get("rates") or []
+    model, variant = canonical_sku(model, variant)
     exact = sku_key(model, variant)
     for row in rates:
-        if row.get("key") == exact:
+        row_model, row_variant = canonical_sku(row.get("model"), row.get("variant"))
+        if sku_key(row_model, row_variant) == exact:
             return row
     # Model-only fallback when variant blank on rate row
     model_l = (model or "").strip().lower()
     for row in rates:
-        if (row.get("model") or "").strip().lower() == model_l and not (row.get("variant") or "").strip():
+        row_model, row_variant = canonical_sku(row.get("model"), row.get("variant"))
+        if (row_model or "").strip().lower() == model_l and not (row_variant or "").strip():
             return row
-    if len(rates) == 1:
-        return rates[0]
     return None
 
 
@@ -191,18 +201,31 @@ def buy_advantage(*, cost_ex: float, list_ex: float, price_basis: str = "") -> f
 
 
 async def list_ex_for_sku(db, model: str = "", variant: str = "") -> float:
-    """Current Price Master Ex for model/variant (live list)."""
+    """Current Price Master Ex for model/variant (live list).
+
+    Match is case-insensitive and catalog-canonical so a converted billed
+    body (PV → FB, FB → DV220, …) reads that body's list, not a sibling.
+    """
+    model, variant = canonical_sku(model, variant)
     model = (model or "").strip()
     variant = (variant or "").strip()
     if not model:
         return 0.0
-    q = {"model": model, "status": {"$ne": "inactive"}}
-    if variant:
-        q["variant"] = variant
-    row = await db.price_master.find_one(q)
-    if not row and variant:
-        row = await db.price_master.find_one({"model": model, "status": {"$ne": "inactive"}})
-    return _num((row or {}).get("exShowroom"))
+    model_l = model.lower()
+    variant_l = variant.lower()
+    fallback = 0.0
+    async for row in db.price_master.find({}):
+        if str(row.get("status") or "active").lower() == "inactive":
+            continue
+        row_model, row_variant = canonical_sku(row.get("model"), row.get("variant"))
+        if (row_model or "").strip().lower() != model_l:
+            continue
+        ex = _num(row.get("exShowroom"))
+        if variant_l and (row_variant or "").strip().lower() == variant_l:
+            return ex
+        if not variant_l and ex > 0 and fallback <= 0:
+            fallback = ex
+    return fallback if not variant_l else 0.0
 
 
 async def resolve_cost_for_basis(db, config: dict, *, model: str, variant: str,
@@ -256,7 +279,13 @@ async def bulk_mark_old(db, *, user: str = "", month_start: Optional[str] = None
         async for row in db[coll].find({}, {"chassis": 1, "model": 1, "variant": 1, "exShowroom": 1}):
             await _mark_row(row, f"bulk_{coll}")
 
-    # Sold this month: leads with soldDate / deliveryDate in month
+    # Sold this month: OEM bill date first, then lead sold / delivery.
+    async for row in db.oem_sold.find(
+        {"soldDate": {"$gte": start}},
+        {"chassis": 1, "model": 1, "variant": 1, "exShowroom": 1, "soldDate": 1},
+    ):
+        await _mark_row(row, "bulk_oem_sold")
+
     lead_q = {
         "$or": [
             {"soldDate": {"$gte": start}},
@@ -319,6 +348,14 @@ async def bulk_mark_old(db, *, user: str = "", month_start: Optional[str] = None
             )
 
     patched_leads = await mirror_stamps_to_leads(db, list(seen))
+    seen_ids = set(lead_ids)
+    async for lead in db.leads.find(
+        {"$or": [{"chassisNumber": {"$in": list(seen)}}, {"units.chassisNumber": {"$in": list(seen)}}]},
+        {"leadId": 1},
+    ):
+        if lead.get("leadId"):
+            seen_ids.add(lead["leadId"])
+    lead_ids = list(seen_ids)
 
     cfg = await save_config(
         db, active=True, user=user, bulk_marked_at=now_iso(),
@@ -329,6 +366,7 @@ async def bulk_mark_old(db, *, user: str = "", month_start: Optional[str] = None
     return {
         "stamped": len(seen),
         "leadsPatched": patched_leads,
+        "leadIds": [lid for lid in lead_ids if lid],
         "monthStart": start,
         "config": cfg,
     }
@@ -437,3 +475,220 @@ async def stamp_new_docs_with_quota(db, docs: list, *, source: str) -> dict:
             hike_date=cfg.get("hikeDate"), rates=cfg.get("rates"), active=True,
             bulk_marked_at=cfg.get("bulkMarkedAt") or None)
     return {"kept": kept, "stampedOld": stamped_old, "stampedNew": stamped_new}
+
+
+def hike_month_bounds(config: Optional[dict] = None) -> tuple:
+    """Inclusive YYYY-MM-DD start/end of the hike month (sold-this-month window)."""
+    cfg = config or {}
+    start = ist_month_start(cfg.get("hikeDate") or ist_today())
+    y, m = int(start[:4]), int(start[5:7])
+    if m == 12:
+        end = f"{y}-12-31"
+    else:
+        from calendar import monthrange
+        end = f"{y}-{m:02d}-{monthrange(y, m)[1]:02d}"
+    return start, end
+
+
+def _in_hike_month(raw, start: str, end: str) -> bool:
+    d = str(raw or "").strip()[:10]
+    return bool(d) and start <= d <= end
+
+
+async def ensure_hike_month_sold_old(db) -> dict:
+    """Keep hike-month OEM bills on the old cost, even if a later sync stamped them new.
+
+    Bulk mark covers yard + sold-this-month once. Chassis billed after that
+    attach with soldDate and must still be old for the hike month. Owner
+    overrides stay as the owner set them.
+    """
+    cfg = await get_config(db)
+    if not cfg.get("active"):
+        return {"stamped": 0, "chassis": []}
+    start, end = hike_month_bounds(cfg)
+    stamped = []
+    async for row in db.oem_sold.find(
+        {"soldDate": {"$gte": start, "$lte": end}},
+        {"chassis": 1, "model": 1, "variant": 1, "exShowroom": 1, "soldDate": 1},
+    ):
+        ch = str(row.get("chassis") or "").strip().upper()
+        if not ch:
+            continue
+        existing = await get_stamp(db, ch)
+        source = str((existing or {}).get("source") or "")
+        if existing and source == "owner_override":
+            continue
+        if existing and existing.get("priceBasis") == BASIS_OLD and _num(existing.get("costEx")) > 0:
+            stamped.append(ch)
+            continue
+        await stamp_chassis(
+            db, chassis=ch, basis=BASIS_OLD, source="sold_hike_month",
+            model=row.get("model") or "", variant=row.get("variant") or "",
+            fallback_ex=_num(row.get("exShowroom")), config=cfg)
+        stamped.append(ch)
+    if stamped:
+        by = await stamps_by_chassis(db, stamped)
+        for ch, stamp in by.items():
+            await db.oem_sold.update_many(
+                {"chassis": ch},
+                {"$set": {
+                    "costEx": stamp["costEx"],
+                    "priceBasis": stamp["priceBasis"],
+                    "costSource": stamp.get("source") or "",
+                }},
+            )
+        await mirror_stamps_to_leads(db, stamped)
+    return {"stamped": len(stamped), "chassis": stamped}
+
+
+async def refresh_after_oem_sync(db) -> list:
+    """After Coulson sold/yard pull: hike-month old stamps + mirror onto leads."""
+    await ensure_hike_month_sold_old(db)
+    chassis = []
+    async for doc in db[COLLECTION].find({}, {"chassis": 1}):
+        ch = str(doc.get("chassis") or "").strip().upper()
+        if ch:
+            chassis.append(ch)
+    if chassis:
+        await mirror_stamps_to_leads(db, chassis)
+    lead_ids = []
+    if not chassis:
+        return lead_ids
+    async for lead in db.leads.find(
+        {"$or": [{"chassisNumber": {"$in": chassis}}, {"units.chassisNumber": {"$in": chassis}}]},
+        {"leadId": 1},
+    ):
+        if lead.get("leadId"):
+            lead_ids.append(lead["leadId"])
+    return lead_ids
+
+
+def _lead_chassis_list(lead: dict) -> list:
+    out = []
+    ch = str((lead or {}).get("chassisNumber") or "").strip().upper()
+    if ch:
+        out.append(ch)
+    for u in (lead or {}).get("units") or []:
+        if not isinstance(u, dict):
+            continue
+        uch = str(u.get("chassisNumber") or "").strip().upper()
+        if uch and uch not in out:
+            out.append(uch)
+    return out
+
+
+async def _cost_for_billed_sku(db, stamp: Optional[dict], model: str, variant: str,
+                               config: Optional[dict] = None) -> tuple:
+    """Locked basis stays; cost follows the billed body when that SKU has a rate."""
+    stamp = stamp or {}
+    basis = str(stamp.get("priceBasis") or "").strip().lower()
+    cost = _num(stamp.get("costEx"))
+    model, variant = canonical_sku(model, variant)
+    stamp_model, stamp_variant = canonical_sku(stamp.get("model"), stamp.get("variant"))
+    if basis and (stamp_variant or "").lower() != (variant or "").lower():
+        cfg = config if config is not None else await get_config(db)
+        billed = await resolve_cost_for_basis(
+            db, cfg, model=model, variant=variant, basis=basis, fallback_ex=0.0)
+        if billed > 0:
+            cost = billed
+    return cost, basis
+
+
+async def earnings_buy_fields(db, lead: dict, *, stamps: Optional[dict] = None,
+                              config: Optional[dict] = None) -> dict:
+    """Buy advantage for one lead from locked chassis cost vs current billed list."""
+    lead = lead or {}
+    cfg = config if config is not None else await get_config(db)
+    chassis = _lead_chassis_list(lead)
+    by = stamps if stamps is not None else await stamps_by_chassis(db, chassis)
+    units = [u for u in (lead.get("units") or []) if isinstance(u, dict)]
+    pack = len(units) > 1 or bool(lead.get("sameOrderMultiUnit"))
+    advantage = 0.0
+    header_cost = 0.0
+    header_basis = ""
+    if pack and units:
+        for i, u in enumerate(units):
+            ch = str(u.get("chassisNumber") or "").strip().upper()
+            stamp = by.get(ch) if ch else None
+            model = u.get("model") or lead.get("interestedModel") or ""
+            variant = u.get("variant") or lead.get("variant") or ""
+            cost, basis = await _cost_for_billed_sku(db, stamp, model, variant, cfg)
+            if cost <= 0:
+                cost = _num(u.get("chassisCostEx") or (lead.get("chassisCostEx") if i == 0 else 0))
+                basis = basis or str(u.get("chassisPriceBasis") or lead.get("chassisPriceBasis") or "")
+            if i == 0:
+                header_cost, header_basis = cost, basis
+            if cost <= 0:
+                continue
+            lst = await list_ex_for_sku(db, model, variant)
+            if lst <= 0:
+                lst = _num(u.get("exShowroom") or lead.get("exShowroom"))
+            advantage = ce.round2(advantage + buy_advantage(
+                cost_ex=cost, list_ex=lst, price_basis=basis))
+    else:
+        ch = str(lead.get("chassisNumber") or "").strip().upper()
+        if not ch and units:
+            ch = str(units[0].get("chassisNumber") or "").strip().upper()
+        stamp = by.get(ch) if ch else None
+        model = lead.get("interestedModel") or ""
+        variant = lead.get("variant") or ""
+        if units and not variant:
+            variant = units[0].get("variant") or ""
+            model = units[0].get("model") or model
+        cost, basis = await _cost_for_billed_sku(db, stamp, model, variant, cfg)
+        if cost <= 0:
+            cost = _num(lead.get("chassisCostEx"))
+            basis = basis or str(lead.get("chassisPriceBasis") or "")
+        header_cost, header_basis = cost, basis
+        if cost > 0:
+            lst = await list_ex_for_sku(db, model, variant)
+            if lst <= 0:
+                lst = _num(lead.get("exShowroom"))
+            advantage = buy_advantage(cost_ex=cost, list_ex=lst, price_basis=basis)
+    return {
+        "oemBuyAdvantage": ce.round2(advantage),
+        "chassisCostEx": header_cost,
+        "chassisPriceBasis": header_basis,
+    }
+
+
+async def hydrate_lead_cost(db, lead: dict) -> dict:
+    """Copy stamp cost onto the lead/units used by recompute. Does not write Cx Demand."""
+    lead = dict(lead or {})
+    fields = await earnings_buy_fields(db, lead)
+    if fields.get("chassisCostEx"):
+        lead["chassisCostEx"] = fields["chassisCostEx"]
+        lead["chassisPriceBasis"] = fields.get("chassisPriceBasis") or lead.get("chassisPriceBasis") or ""
+    units = lead.get("units") if isinstance(lead.get("units"), list) else []
+    if units:
+        chassis = _lead_chassis_list(lead)
+        by = await stamps_by_chassis(db, chassis)
+        cfg = await get_config(db)
+        new_units = []
+        for u in units:
+            rec = dict(u) if isinstance(u, dict) else {}
+            ch = str(rec.get("chassisNumber") or "").strip().upper()
+            stamp = by.get(ch) if ch else None
+            if stamp:
+                cost, basis = await _cost_for_billed_sku(
+                    db, stamp, rec.get("model") or lead.get("interestedModel") or "",
+                    rec.get("variant") or lead.get("variant") or "", cfg)
+                if cost > 0:
+                    rec["chassisCostEx"] = cost
+                    rec["chassisPriceBasis"] = basis
+            new_units.append(rec)
+        lead["units"] = new_units
+    return lead
+
+
+def dealer_earnings_date(lead: dict) -> str:
+    """Month bucket for Dealer Earnings: OEM sold date, then delivery, then booking."""
+    row = lead or {}
+    sold = str(row.get("soldDate") or "").strip()
+    for u in row.get("units") or []:
+        if not isinstance(u, dict):
+            continue
+        ud = str(u.get("soldDate") or "").strip()
+        if ud and (not sold or ud > sold):
+            sold = ud
+    return sold or str(row.get("deliveryDate") or "").strip() or str(row.get("bookingDate") or "").strip()
