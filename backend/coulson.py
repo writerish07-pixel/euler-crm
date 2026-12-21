@@ -618,8 +618,9 @@ def fetch_present_inventory(token: str, limit=INVENTORY_PAGE):
 #     Created, debit-note claims (line items + header Linked Vehicles chassis).
 #   THIS SYNC — Invoice List CANCELLED (drop those chassis from leads),
 #     BOOKED / PILOT / DEMO as held (not sellable yard).
-#   NOT YET — Create Quotation, Quotation List, Stock Transfer, Vehicle
-#     E-POD, Vehicle Order documents (the order catalog of models is read),
+#   THIS SYNC — Vehicle E-POD list (transported details on In transit).
+#   NOT YET — Create Quotation, Quotation List, Stock Transfer,
+#     Vehicle Order documents (the order catalog of models is read),
 #     KYC amendments, Inbound/Prime tickets, Euler Assured, AMC/EW offers,
 #     Warranty Parts, service Analytics, Announcements, Complaint Management,
 #     Downloads. Workshop and warranty routes stay out of this sales sync.
@@ -739,6 +740,16 @@ def _merge_vehicle_rows(rows, chunk, status=""):
         by_key[key] = len(rows)
         rows.append(row)
     return rows
+
+
+def fetch_vehicle_pods(token: str, limit=50, meta=None):
+    """Dealer Vehicle E-POD list — transporter, truck, LR, and dispatch fields.
+
+    Same read the Coulson e-POD tab runs: GET vehicle-pods/list.
+    """
+    return _page_rows(token, "vehicle-pods/list", {
+        "sort": json.dumps(["created_at", "DESC"]),
+    }, limit=limit, meta=meta)
 
 
 def fetch_transit_inventory(token: str, limit=INVENTORY_PAGE):

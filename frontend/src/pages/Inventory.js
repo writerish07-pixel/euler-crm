@@ -415,6 +415,24 @@ export default function Inventory() {
             { key: "chassis", label: "Chassis", mono: true, render: (r) => <span className="text-xs">{r.chassis}</span> },
             { key: "priceBasis", label: "Cost lock", render: (r) => <CostBasisBadge row={r} /> },
             { key: "destinationCity", label: "To", render: (r) => r.destinationCity || r.showroomCity || "—" },
+            { key: "epodStatus", label: "E-POD", render: (r) => r.epodStatus || (r.hasEpodEntry ? "On file" : "—") },
+            { key: "transporterName", label: "Transporter", render: (r) => r.transporterName || "—" },
+            { key: "truckNumber", label: "Truck", mono: true, render: (r) => r.truckNumber || "—" },
+            { key: "lrNumbers", label: "LR", mono: true, render: (r) => r.lrNumbers || "—" },
+            { key: "driverName", label: "Driver", render: (r) => (
+              <div>
+                <div>{r.driverName || "—"}</div>
+                {r.driverPhone ? <div className="text-xs text-ink-faint font-mono">{r.driverPhone}</div> : null}
+              </div>
+            ) },
+            { key: "epodDispatchedAt", label: "Dispatched", render: (r) => (
+              r.epodDispatchedAt || r.dispatchedDate ? fmtDate(r.epodDispatchedAt || r.dispatchedDate) : "—"
+            ) },
+            { key: "sourceName", label: "From", render: (r) => r.sourceName || "—" },
+            { key: "transportationMode", label: "Mode", render: (r) => r.transportationMode || "—" },
+            { key: "vehicleEta", label: "ETA", align: "right", mono: true, render: (r) => (
+              r.vehicleEta == null || r.vehicleEta === "" ? "—" : `${r.vehicleEta} d`
+            ) },
             { key: "live", label: "Live location", render: (r) => {
               const has = r.hasLiveLocation || (r.liveLat != null && r.liveLng != null);
               if (!has) return <span className="text-ink-faint text-xs">—</span>;

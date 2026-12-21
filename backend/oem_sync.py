@@ -327,6 +327,142 @@ def _transit_live_fields(vehicle) -> dict:
     }
 
 
+_EPOD_STAMP_KEYS = (
+    "epodStatus", "epodInvoiceNumber", "transporterName", "truckNumber",
+    "lrNumbers", "transportationMode", "tcNumber", "driverName", "driverPhone",
+    "transporterSupervisor", "supervisorPhone", "supervisorEmail",
+    "ewayBillNumber", "vehicleEta", "sourceName", "sourceType",
+    "destinationName", "destinationType", "epodDispatchedAt", "epodDeliveredAt",
+    "gateOutNumber", "gateOutAt", "fabricatorName", "fabricatorAddress",
+)
+
+
+def _epod_text(row, *keys) -> str:
+    for key in keys:
+        raw = (row or {}).get(key)
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, (list, tuple)):
+            text = ", ".join(str(item).strip() for item in raw if str(item).strip())
+        else:
+            text = str(raw).strip()
+        if text:
+            return text
+    return ""
+
+
+def epod_transport_fields(pod) -> dict:
+    """Transported details Coulson shows on the Vehicle E-POD tab."""
+    pod = pod or {}
+    eta = pod.get("vehicle_eta")
+    if eta in (None, ""):
+        eta = pod.get("vehicleEta")
+    try:
+        eta_num = float(eta) if eta not in (None, "") else None
+    except (TypeError, ValueError):
+        eta_num = None
+    return {
+        "epodStatus": _epod_text(pod, "status"),
+        "epodInvoiceNumber": _epod_text(pod, "invoice_number", "invoiceNumber"),
+        "transporterName": _epod_text(pod, "transporter_name", "transporterName"),
+        "truckNumber": _epod_text(pod, "truck_number", "truckNumber"),
+        "lrNumbers": _epod_text(pod, "lr_numbers", "lrNumbers", "lr_number"),
+        "transportationMode": _epod_text(pod, "transportation_mode", "transportationMode"),
+        "tcNumber": _epod_text(pod, "tc_number", "tcNumber"),
+        "driverName": _epod_text(pod, "driver_name", "driverName"),
+        "driverPhone": _epod_text(pod, "driver_phone", "driverPhone"),
+        "transporterSupervisor": _epod_text(
+            pod, "transporter_supervisor_name", "transporterSupervisorName"),
+        "supervisorPhone": _epod_text(
+            pod, "transporter_supervisor_contact", "transporterPhone"),
+        "supervisorEmail": _epod_text(
+            pod, "transporter_supervisor_email", "transporter_email",
+            "transporterSupervisorEmail", "transporterEmail"),
+        "ewayBillNumber": _epod_text(pod, "eway_bill_number", "ewayBillNumber"),
+        "vehicleEta": eta_num,
+        "sourceName": _epod_text(pod, "source_custodian_name", "sourceCustodianName"),
+        "sourceType": _epod_text(pod, "source_custodian_type", "sourceCustodianType"),
+        "destinationName": _epod_text(
+            pod, "destination_custodian_name", "destinationCustodianName"),
+        "destinationType": _epod_text(
+            pod, "destination_custodian_type", "destinationCustodianType"),
+        "epodDispatchedAt": _epod_text(pod, "dispatched_at", "dispatchedAt"),
+        "epodDeliveredAt": _epod_text(pod, "delivered_at", "deliveredAt"),
+        "gateOutNumber": _epod_text(pod, "gate_out_number", "gateOutNumber"),
+        "gateOutAt": _epod_text(pod, "gate_out_ts", "gateOutTs"),
+        "fabricatorName": _epod_text(pod, "ship_to_party_name", "shipToPartyName")
+            if pod.get("is_fabricator") or pod.get("isFabricator") else "",
+        "fabricatorAddress": _epod_text(
+            pod, "ship_to_party_address", "shipToPartyAddress")
+            if pod.get("is_fabricator") or pod.get("isFabricator") else "",
+    }
+
+
+def _epod_choice_rank(pod) -> int:
+    status = str((pod or {}).get("status") or "").strip().upper().replace(" ", "_").replace("-", "_")
+    if status in ("CANCELLED", "CANCELED"):
+        return 0
+    if status in ("UNDER_DISPATCH", "WAITING_FOR_FTL", "DISPATCHED"):
+        return 2
+    return 1
+
+
+def best_epod_by_chassis(pods) -> dict:
+    """Newest live e-POD row per chassis. Cancelled rows are ignored.
+
+    The list is pulled newest-first, so the first row at a given rank wins.
+    """
+    best = {}
+    for pod in pods or []:
+        if not isinstance(pod, dict):
+            continue
+        ch = vehicle_chassis(pod)
+        rank = _epod_choice_rank(pod)
+        if not ch or rank <= 0:
+            continue
+        prev = best.get(ch)
+        if prev is None or rank > prev[0]:
+            best[ch] = (rank, pod)
+    return {ch: pod for ch, (_rank, pod) in best.items()}
+
+
+def stamp_transit_epod(docs, pods) -> None:
+    """Copy e-POD transported details onto matching in-transit chassis."""
+    by_ch = best_epod_by_chassis(pods)
+    for doc in docs or []:
+        pod = by_ch.get(_norm_chassis((doc or {}).get("chassis")))
+        if not pod:
+            continue
+        doc.update(epod_transport_fields(pod))
+        doc["hasEpodEntry"] = True
+
+
+async def previous_transit_epod(db) -> dict:
+    """Last stored e-POD stamps, used when the e-POD pull itself fails."""
+    out = {}
+    projection = {"chassis": 1, "hasEpodEntry": 1}
+    for key in _EPOD_STAMP_KEYS:
+        projection[key] = 1
+    async for row in db.oem_inventory_transit.find({}, projection):
+        ch = _norm_chassis(row.get("chassis"))
+        if not ch:
+            continue
+        kept = {key: row.get(key) for key in _EPOD_STAMP_KEYS if row.get(key) not in (None, "")}
+        if row.get("hasEpodEntry"):
+            kept["hasEpodEntry"] = True
+        if kept:
+            out[ch] = kept
+    return out
+
+
+def restore_transit_epod(docs, previous) -> None:
+    previous = previous or {}
+    for doc in docs or []:
+        kept = previous.get(_norm_chassis((doc or {}).get("chassis")))
+        if kept:
+            doc.update(kept)
+
+
 def _inventory_doc(vehicle, sku, price):
     emch = str(
         vehicle.get("emch") or vehicle.get("registration_number")
@@ -600,6 +736,20 @@ async def sync_from_coulson(db, *, username=None, password=None, on_body_adopted
         doc["stockStatus"] = "transit"
         doc.update(_transit_live_fields(v))
         transit_docs.append(doc)
+    # E-POD is a separate Coulson tab. A failed pull must not drop the
+    # in-transit rows or the GPS fields already stored on them.
+    if transit_docs:
+        pods = None
+        try:
+            pods = await asyncio.to_thread(coulson_client.fetch_vehicle_pods, token) or []
+        except coulson_client.CoulsonError as e:
+            log.warning("Coulson e-POD list skipped: %s", e)
+        except Exception:
+            log.exception("Coulson e-POD list failed")
+        if pods is not None:
+            stamp_transit_epod(transit_docs, pods)
+        else:
+            restore_transit_epod(transit_docs, await previous_transit_epod(db))
     try:
         import chassis_cost as chassis_cost_mod
         await chassis_cost_mod.stamp_new_docs_with_quota(db, transit_docs, source="transit_sync")
@@ -2229,6 +2379,70 @@ async def reconcile_customer_billed_bodies(db):
         await db.oem_sold.update_one({"chassis": sold.get("chassis")}, patch)
         changed.append(ch)
     return {"updated": len(changed), "chassis": changed}
+
+
+def _lead_variant_for_chassis(lead, chassis):
+    want = _norm_chassis(chassis)
+    for unit in (lead or {}).get("units") or []:
+        if _norm_chassis((unit or {}).get("chassisNumber")) == want:
+            return str((unit or {}).get("variant") or (lead or {}).get("variant") or "").strip()
+    return str((lead or {}).get("variant") or "").strip()
+
+
+async def list_body_change_register(db):
+    """Chassis whose customer tax invoice names a different body than the company bill.
+
+    Only rows already marked by reconcile_customer_billed_bodies are listed.
+    A discounted invoice, or a body the company itself billed, stays off this register.
+    """
+    invoices_by_chassis = {}
+    async for inv in db.oem_invoices.find({}):
+        ch = _norm_chassis(inv.get("chassis"))
+        if ch:
+            invoices_by_chassis.setdefault(ch, []).append(inv)
+    leads_by_chassis = {}
+    async for lead in db.leads.find({}):
+        if _lead_is_cancelled(lead):
+            continue
+        for ch in lead_chassis_list(lead):
+            leads_by_chassis.setdefault(ch, lead)
+    rows = []
+    async for sold in db.oem_sold.find({}):
+        customer_var = str(sold.get("customerBilledVariant") or "").strip()
+        company_var = str(sold.get("oemCompanyVariant") or "").strip()
+        if not customer_var or not company_var:
+            continue
+        customer_body = str(sold.get("customerBilledBodyType") or "").strip()
+        company_body = str(sold.get("oemCompanyBodyType") or "").strip()
+        if customer_var == company_var and customer_body == company_body:
+            continue
+        ch = _norm_chassis(sold.get("chassis"))
+        if not ch:
+            continue
+        inv = _live_invoice_for_sold(sold, invoices_by_chassis)
+        lead = leads_by_chassis.get(ch) or {}
+        rows.append({
+            "chassis": sold.get("chassis") or ch,
+            "invoiceNumber": sold.get("invoiceNumber") or (inv or {}).get("invoiceNumber") or "",
+            "soldDate": str(sold.get("soldDate") or (inv or {}).get("soldDate") or "")[:10],
+            "customerName": sold.get("customerName") or (inv or {}).get("customerName")
+                or lead.get("customerName") or "",
+            "mobile": sold.get("mobile") or (inv or {}).get("mobile") or lead.get("mobile") or "",
+            "model": sold.get("customerBilledModel") or sold.get("model") or "",
+            "companyModel": sold.get("oemCompanyModel") or "",
+            "companyVariant": company_var,
+            "companyBodyType": company_body,
+            "customerVariant": customer_var,
+            "customerBodyType": customer_body,
+            "bodyChange": f"{company_body or company_var} → {customer_body or customer_var}",
+            "invoiceAmount": _invoice_amount(inv) or 0,
+            "exShowroom": sold.get("exShowroom") or 0,
+            "leadId": lead.get("leadId") or "",
+            "crmVariant": _lead_variant_for_chassis(lead, ch),
+            "crmModel": lead.get("interestedModel") or "",
+        })
+    rows.sort(key=lambda r: (str(r.get("soldDate") or ""), str(r.get("chassis") or "")), reverse=True)
+    return rows
 
 
 def available_body_fields(row):

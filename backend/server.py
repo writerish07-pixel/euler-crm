@@ -14833,6 +14833,27 @@ async def list_oem_pdi_pending():
             "syncedAt": max((r.get("syncedAt") or "" for r in rows), default="")}
 
 
+@api.get("/body-change-register", dependencies=[Depends(oem_claim_desk_only)])
+async def list_body_change_register(month: Optional[str] = None, year: Optional[str] = None):
+    """Chassis billed to the customer on a different body than the company billed the dealer.
+
+    Reconcile only records the customer body on the Sold row. This GET does not
+    reprice leads or change billing, yard, or earnings logic.
+    """
+    period = _parse_period(month, year)
+    try:
+        await oem_sync.reconcile_customer_billed_bodies(db)
+    except Exception:
+        logging.exception("Body change register could not reconcile customer-billed bodies")
+    rows = await oem_sync.list_body_change_register(db)
+    visible = [r for r in rows if oem_sync.sold_row_in_period(r, period)]
+    return {
+        "rows": visible,
+        "count": len(visible),
+        "period": getattr(period, "label", "") or "All",
+    }
+
+
 @api.get("/oem-billing", dependencies=[Depends(oem_claim_desk_only)])
 async def list_oem_billing(month: Optional[str] = None, year: Optional[str] = None,
                            bucket: str = ""):
