@@ -110,6 +110,49 @@ def test_customer_bill_patch_records_fb_to_dv_from_invoice_af_122():
     assert oem_sync.customer_bill_patch(sold, invoice, {}) is None
 
 
+def test_earlier_months_use_that_month_list_not_december_master():
+    """Price Master holds the December circular. Earlier conversions still match."""
+    master = {
+        ("Turbo Max", "Maxx (FB)"): 790000,
+        ("Turbo Max", "Maxx (PV)"): 815000,
+        ("Turbo Max", "Maxx (DV220)"): 855000,
+    }
+    cases = [
+        ("Maxx (PV)", 760000, "2026-07-04", "Maxx (FB)"),
+        ("Maxx (FB)", 749000, "2026-08-31", "Maxx (PV)"),
+        ("Maxx (FB)", 785000, "2026-09-15", "Maxx (PV)"),
+        ("Maxx (FB)", 824999, "2026-10-16", "Maxx (DV220)"),
+        ("Maxx (PV)", 775000, "2026-11-28", "Maxx (FB)"),
+        ("Maxx (PV)", 824999, "2026-11-30", "Maxx (DV220)"),
+    ]
+    for company, amount, sold_date, billed in cases:
+        hit = oem_sync.customer_sku_from_invoice_amount(
+            _sku(company), amount, sold_date, master)
+        assert hit is not None, (company, amount, sold_date)
+        assert hit.crm_variant == billed
+
+
+def test_discount_and_june_catalog_collision_do_not_remap():
+    master = {
+        ("Turbo Max", "Maxx (FB)"): 790000,
+        ("Turbo Max", "Maxx (PV)"): 815000,
+        ("Turbo Max", "Maxx (DV220)"): 855000,
+    }
+    fb = _sku("Maxx (FB)")
+    pv = _sku("Maxx (PV)")
+    # August near-miss and catalog amount are not the August PV list.
+    assert oem_sync.customer_sku_from_invoice_amount(pv, 766970, "2026-08-20", master) is None
+    assert oem_sync.customer_sku_from_invoice_amount(pv, 770000, "2026-08-20", master) is None
+    # September discount misses every sibling list.
+    assert oem_sync.customer_sku_from_invoice_amount(fb, 774500, "2026-09-10", master) is None
+    # June PV bills sit on 760000, which is the July FB catalog price. Do not convert.
+    assert oem_sync.customer_sku_from_invoice_amount(pv, 760000, "2026-06-12", master) is None
+    assert oem_sync.customer_sku_from_invoice_amount(pv, 760000, "2026-05-12", master) is None
+    # Same-body July and August lists stay on the Coulson body.
+    assert oem_sync.customer_sku_from_invoice_amount(pv, 770000, "2026-07-04", master) is None
+    assert oem_sync.customer_sku_from_invoice_amount(fb, 739000, "2026-08-10", master) is None
+
+
 def test_discounted_invoice_keeps_coulson_body():
     sold = {
         "chassis": "MD9KEEPFB",

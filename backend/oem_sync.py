@@ -2067,7 +2067,19 @@ def _converted_body_sku(base_sku, load_body):
 # Dealer tax-invoice ex-showroom from 1 Dec 2026. Coulson vehicle master often
 # still names the body the company billed the dealer (MAXX_FB) while the
 # customer invoice amount is the converted body (DV 855000, PV 815000, FB 790000).
+# Earlier months use that month's own invoice list. Price Master now holds the
+# December circular, so a pre-December amount must not be matched against it.
+# May and June invoices do not follow the catalog OEM list (May/June PV bills
+# sit on 760000, the FB catalog price), so those months stay unmatched unless
+# the amount equals a stored master price.
 _DEC_CUSTOMER_LIST_FROM = "2026-12-01"
+_CUSTOMER_LIST_SEPT_FROM = "2026-09-01"
+_CUSTOMER_LIST_AUG_FROM = "2026-08-01"
+_CUSTOMER_LIST_JUL_FROM = "2026-07-01"
+_SEPT_CUSTOMER_UPLIFT = 15000
+# August 2026 Coulson invoice majorities sit ₹21,000 under the catalog OEM list
+# (Maxx FB 739000, PV 749000, DV220 788999, City FB 604000).
+_AUG_CUSTOMER_LIST_OFFSET = -21000
 _DEC_CUSTOMER_LIST = {
     ("Turbo Max", "City (DAC)"): 614999,
     ("Turbo Max", "City (FB)"): 655000,
@@ -2085,11 +2097,35 @@ _DEC_CUSTOMER_LIST = {
 }
 
 
+def _turbo_catalog_customer_ex(model, variant):
+    """Catalog OEM ex-showroom for a Turbo SKU, or 0 when this is not Turbo."""
+    sku = cat.resolve_sku(model, variant)
+    if not sku or str(sku.oem_model or "").strip().lower() != "turbo":
+        return 0.0
+    try:
+        ex = float(getattr(sku, "expected_price", 0) or 0)
+    except (TypeError, ValueError):
+        ex = 0.0
+    return ex if ex > 0 else 0.0
+
+
 def _customer_list_price(model, variant, sold_date, master_ex=0.0):
     sold_date = str(sold_date or "")[:10]
     key = (str(model or "").strip(), str(variant or "").strip())
-    if sold_date >= _DEC_CUSTOMER_LIST_FROM and key in _DEC_CUSTOMER_LIST:
-        return float(_DEC_CUSTOMER_LIST[key])
+    if sold_date >= _DEC_CUSTOMER_LIST_FROM:
+        if key in _DEC_CUSTOMER_LIST:
+            return float(_DEC_CUSTOMER_LIST[key])
+        sku = cat.resolve_sku(model, variant)
+        if sku and (sku.crm_model, sku.crm_variant) in _DEC_CUSTOMER_LIST:
+            return float(_DEC_CUSTOMER_LIST[(sku.crm_model, sku.crm_variant)])
+    catalog = _turbo_catalog_customer_ex(model, variant)
+    if catalog > 0 and sold_date:
+        if _CUSTOMER_LIST_SEPT_FROM <= sold_date < _DEC_CUSTOMER_LIST_FROM:
+            return catalog + _SEPT_CUSTOMER_UPLIFT
+        if _CUSTOMER_LIST_AUG_FROM <= sold_date < _CUSTOMER_LIST_SEPT_FROM:
+            return catalog + _AUG_CUSTOMER_LIST_OFFSET
+        if _CUSTOMER_LIST_JUL_FROM <= sold_date < _CUSTOMER_LIST_AUG_FROM:
+            return catalog
     try:
         ex = float(master_ex or 0)
     except (TypeError, ValueError):
