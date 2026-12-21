@@ -581,6 +581,10 @@ async def sync_from_coulson(db, *, username=None, password=None, on_body_adopted
     invoice_count = await replace_oem_invoices(
         db, getattr(sold_vehicles, "invoices", ()) or (),
         ok=getattr(sold_vehicles, "invoice_list_ok", False))
+    try:
+        await reconcile_customer_billed_bodies(db)
+    except Exception:
+        log.exception("Customer-billed body reconcile after invoice sync failed")
     transit_docs = []
     for v in transit_vehicles:
         sku = None
@@ -1910,14 +1914,85 @@ def _converted_body_sku(base_sku, load_body):
     )
 
 
+# Dealer tax-invoice ex-showroom from 1 Dec 2026. Coulson vehicle master often
+# still names the body the company billed the dealer (MAXX_FB) while the
+# customer invoice amount is the converted body (DV 855000, PV 815000, FB 790000).
+_DEC_CUSTOMER_LIST_FROM = "2026-12-01"
+_DEC_CUSTOMER_LIST = {
+    ("Turbo Max", "City (DAC)"): 614999,
+    ("Turbo Max", "City (FB)"): 655000,
+    ("Turbo Max", "City (PV)"): 680000,
+    ("Turbo Max", "City (HD)"): 715000,
+    ("Turbo Max", "City (DV200)"): 720000,
+    ("Turbo Max", "Maxx (FB)"): 790000,
+    ("Turbo Max", "Maxx (PV)"): 815000,
+    ("Turbo Max", "Maxx (HD)"): 850000,
+    ("Turbo Max", "Maxx (DV220)"): 855000,
+    ("Turbo Max", "FastCharge (FB)"): 890000,
+    ("Turbo Max", "FastCharge (PV)"): 915000,
+    ("Turbo Max", "FastCharge (HD)"): 950000,
+    ("Turbo Max", "FastCharge (DV220)"): 955000,
+}
+
+
+def _customer_list_price(model, variant, sold_date, master_ex=0.0):
+    sold_date = str(sold_date or "")[:10]
+    key = (str(model or "").strip(), str(variant or "").strip())
+    if sold_date >= _DEC_CUSTOMER_LIST_FROM and key in _DEC_CUSTOMER_LIST:
+        return float(_DEC_CUSTOMER_LIST[key])
+    try:
+        ex = float(master_ex or 0)
+    except (TypeError, ValueError):
+        ex = 0.0
+    return ex if ex > 0 else 0.0
+
+
+def customer_sku_from_invoice_amount(base_sku, amount, sold_date="", master_prices=None):
+    """Sibling body whose list price equals the customer invoice amount.
+
+    Returns None when the amount matches the Coulson body, matches no body,
+    or matches more than one body. A discount that misses every list price
+    is left on the Coulson body.
+    """
+    try:
+        amount = float(amount or 0)
+    except (TypeError, ValueError):
+        return None
+    if not base_sku or amount <= 0:
+        return None
+    master_prices = master_prices or {}
+    hits = []
+    for sku in cat.CATALOG:
+        if sku.oem_model != base_sku.oem_model or sku.oem_variant != base_sku.oem_variant:
+            continue
+        price = _customer_list_price(
+            sku.crm_model, sku.crm_variant, sold_date,
+            master_prices.get((sku.crm_model, sku.crm_variant), 0),
+        )
+        if price > 0 and abs(price - amount) < 1:
+            hits.append(sku)
+    if len(hits) != 1:
+        return None
+    if hits[0].key == base_sku.key:
+        return None
+    return hits[0]
+
+
 def sold_body_fields(row):
     """Catalog-mapped CRM model/variant/body from a Sold row, or None.
 
     Converted chassis often keep the original SAP id / available body on Sold.
     Prefer updated load body (billed body) when it maps to another SKU in the
     same family — FB→DV, FB→PV, PV→DV, HD→DV, and any other body change.
+    A customer tax invoice whose amount is another body's list price wins:
+    the company can bill the dealer FB while the customer is billed DV.
     """
     row = row or {}
+    customer = str(row.get("customerBilledVariant") or "").strip()
+    if customer:
+        sku = cat.resolve_sku(row.get("customerBilledModel") or row.get("model"), customer)
+        if sku:
+            return _fields_from_sku(sku)
     stub_sku = cat.sku_for_oem_row(oem_stub_from_vehicle(row))
     key = str(row.get("oemSkuKey") or "").strip()
     key_sku = next((s for s in cat.CATALOG if s.key == key), None) if key else None
@@ -1934,13 +2009,242 @@ def sold_body_fields(row):
     return _fields_from_sku(converted or stub_sku or key_sku or pair_sku)
 
 
+def coulson_sold_body_fields(row):
+    """Body Coulson / the company bill names, ignoring the customer tax invoice."""
+    row = dict(row or {})
+    if str(row.get("oemCompanyVariant") or "").strip():
+        row["model"] = row.get("oemCompanyModel") or row.get("model") or ""
+        row["variant"] = row.get("oemCompanyVariant") or ""
+        if row.get("oemCompanyBodyType"):
+            row["bodyType"] = row.get("oemCompanyBodyType")
+        if row.get("oemCompanySkuKey"):
+            row["oemSkuKey"] = row.get("oemCompanySkuKey")
+    for key in (
+            "customerBilledModel", "customerBilledVariant", "customerBilledBodyType",
+            "customerBilledSkuKey"):
+        row.pop(key, None)
+    return sold_body_fields(row)
+
+
+async def _price_master_ex_map(db):
+    out = {}
+    async for row in db.price_master.find(
+            {}, {"model": 1, "variant": 1, "exShowroom": 1, "status": 1}):
+        if str(row.get("status") or "active").strip().lower() == "inactive":
+            continue
+        model, variant = cat.canonical_model_variant(row.get("model"), row.get("variant"))
+        try:
+            ex = float(row.get("exShowroom") or 0)
+        except (TypeError, ValueError):
+            ex = 0.0
+        if model and variant and ex > 0:
+            out[(model, variant)] = ex
+    return out
+
+
+def _invoice_amount(inv):
+    try:
+        amount = float((inv or {}).get("amount"))
+    except (TypeError, ValueError):
+        return None
+    return amount if amount > 0 else None
+
+
+def _live_invoice_for_sold(sold, invoices_by_chassis):
+    """Created invoice for this chassis. Prefer the invoice number on the Sold row."""
+    ch = _norm_chassis((sold or {}).get("chassis"))
+    rows = [
+        inv for inv in (invoices_by_chassis or {}).get(ch) or []
+        if not _is_cancelled_invoice_status(inv)
+    ]
+    if not rows:
+        return None
+    want = _norm_invoice((sold or {}).get("invoiceNumber"))
+    if want:
+        for inv in rows:
+            if _norm_invoice(inv.get("invoiceNumber")) == want:
+                return inv
+    rows.sort(key=lambda inv: str(inv.get("soldDate") or ""), reverse=True)
+    return rows[0]
+
+
+def customer_bill_patch(sold, invoice, master_prices=None):
+    """Sold $set / $unset when the customer invoice amount names another body.
+
+    Returns None when the stored row already matches. A missing invoice, an
+    amount that is the Coulson body list, or an amount that matches no single
+    sibling list leaves the Coulson body in place.
+    """
+    sold = sold or {}
+    company = coulson_sold_body_fields(sold)
+    if not company or not company.get("variant"):
+        return None
+    company_sku = cat.resolve_sku(company.get("model"), company.get("variant"))
+    amount = _invoice_amount(invoice)
+    sold_date = str(sold.get("soldDate") or (invoice or {}).get("soldDate") or "")[:10]
+    customer = None
+    if company_sku and amount:
+        customer = customer_sku_from_invoice_amount(
+            company_sku, amount, sold_date, master_prices)
+    if customer:
+        price = _customer_list_price(
+            customer.crm_model, customer.crm_variant, sold_date,
+            (master_prices or {}).get((customer.crm_model, customer.crm_variant), 0),
+        )
+        patch = {
+            "customerBilledModel": customer.crm_model,
+            "customerBilledVariant": customer.crm_variant,
+            "customerBilledBodyType": customer.body_type,
+            "customerBilledSkuKey": customer.key,
+            "oemCompanyModel": company.get("model") or "",
+            "oemCompanyVariant": company.get("variant") or "",
+            "oemCompanyBodyType": company.get("bodyType") or "",
+            "oemCompanySkuKey": company.get("oemSkuKey") or "",
+            "model": customer.crm_model,
+            "variant": customer.crm_variant,
+            "bodyType": customer.body_type,
+            "oemSkuKey": customer.key,
+            "billedBodyType": customer.body_type,
+            "availableBodyType": company.get("bodyType") or "",
+            "availableVariant": company.get("variant") or "",
+            "exShowroom": price or sold.get("exShowroom") or 0,
+        }
+        if all(str(sold.get(k) or "") == str(v or "") for k, v in patch.items()
+               if k != "exShowroom") and abs(float(sold.get("exShowroom") or 0) - float(patch["exShowroom"] or 0)) < 1:
+            return None
+        return {"$set": patch}
+    if not str(sold.get("customerBilledVariant") or "").strip():
+        return None
+    restore_price = _customer_list_price(
+        company.get("model"), company.get("variant"), sold_date,
+        (master_prices or {}).get((company.get("model"), company.get("variant")), 0),
+    )
+    return {
+        "$set": {
+            "model": company.get("model") or sold.get("model") or "",
+            "variant": company.get("variant") or "",
+            "bodyType": company.get("bodyType") or "",
+            "oemSkuKey": company.get("oemSkuKey") or "",
+            "billedBodyType": company.get("bodyType") or "",
+            "availableBodyType": "",
+            "availableVariant": "",
+            "exShowroom": restore_price or sold.get("exShowroom") or 0,
+        },
+        "$unset": {
+            "customerBilledModel": "",
+            "customerBilledVariant": "",
+            "customerBilledBodyType": "",
+            "customerBilledSkuKey": "",
+            "oemCompanyModel": "",
+            "oemCompanyVariant": "",
+            "oemCompanyBodyType": "",
+            "oemCompanySkuKey": "",
+        },
+    }
+
+
+async def adopt_customer_billed_bodies_on_leads(db, *, on_body_adopted=None,
+                                                on_variants_corrected=None):
+    """Move CRM files onto the customer-invoice body after reconcile.
+
+    Only chassis whose Sold row now carries customerBilledVariant are touched.
+    A lead whose variant already matches is left alone.
+    """
+    sold_rows = []
+    async for row in db.oem_sold.find({"customerBilledVariant": {"$nin": [None, ""]}}):
+        if _norm_chassis(row.get("chassis")):
+            sold_rows.append(row)
+    if not sold_rows:
+        return []
+    by_ch = {_norm_chassis(row.get("chassis")): row for row in sold_rows}
+    chassis = list(by_ch)
+    updated = []
+    async for lead in db.leads.find({"$or": [
+            {"chassisNumber": {"$in": chassis}},
+            {"units.chassisNumber": {"$in": chassis}},
+    ]}):
+        lid = lead.get("leadId")
+        if not lid or _lead_is_cancelled(lead):
+            continue
+        family = []
+        for ch in lead_chassis_list(lead):
+            if ch in by_ch:
+                family.append(by_ch[ch])
+        header = _norm_chassis(lead.get("chassisNumber"))
+        row = by_ch.get(header) or (family[0] if len(family) == 1 else None)
+        if not row and not family:
+            continue
+        before = variant_snapshot(lead)
+        patch = fill_lead_skus(lead, family or ([row] if row else []))
+        fields = sold_body_fields(row) if row else None
+        adopted = False
+        if row and fields and can_adopt_sold_body(lead, row):
+            kept = confirmed_chassis_stands(lead, row)
+            adopt = lead_allows_body_adopt(lead) and not kept
+            patch.update(sold_body_adopt_patch(lead, row, adopt=adopt))
+            units = apply_sold_body_to_units(
+                patch.get("units") or list(lead.get("units") or []),
+                row, fields, adopt=adopt)
+            if units:
+                patch["units"] = units
+            adopted = adopt
+        if not patch:
+            continue
+        await db.leads.update_one({"leadId": lid}, {"$set": patch})
+        lead.update(patch)
+        updated.append(lid)
+        changes = variant_changes(before, lead)
+        if changes and on_variants_corrected:
+            await on_variants_corrected(lid, changes)
+        if adopted and on_body_adopted:
+            await on_body_adopted(lid)
+    return updated
+
+
+async def reconcile_customer_billed_bodies(db):
+    """Record the body on the customer tax invoice when Coulson still shows the dealer body.
+
+    Chassis MD9EVDAD26L217086 is the pattern: Coulson sold row and SAP name stay
+    MAXX_FB / ₹7,90,000, while invoice AF-122-I26270307 bills the customer
+    MAXX_DV / ₹8,55,000. Only an amount that equals exactly one sibling list
+    price is treated as that conversion.
+    """
+    invoices_by_chassis = {}
+    async for inv in db.oem_invoices.find({}):
+        ch = _norm_chassis(inv.get("chassis"))
+        if ch:
+            invoices_by_chassis.setdefault(ch, []).append(inv)
+    if not invoices_by_chassis:
+        return {"updated": 0, "chassis": []}
+    master = await _price_master_ex_map(db)
+    changed = []
+    async for sold in db.oem_sold.find({}):
+        inv = _live_invoice_for_sold(sold, invoices_by_chassis)
+        patch = customer_bill_patch(sold, inv, master)
+        if not patch:
+            continue
+        ch = _norm_chassis(sold.get("chassis"))
+        if not ch:
+            continue
+        await db.oem_sold.update_one({"chassis": sold.get("chassis")}, patch)
+        changed.append(ch)
+    return {"updated": len(changed), "chassis": changed}
+
+
 def available_body_fields(row):
     """Yard / factory body the chassis was available as — not the billed body.
 
     Coulson keeps `load_body` (available) and `updated_load_body` (billed).
     originalVariant on a CRM unit is the same available SKU after a conversion.
+    When the customer invoice names a different body, the company body is stored
+    on oemCompanyVariant.
     """
     row = row or {}
+    company_var = str(row.get("oemCompanyVariant") or "").strip()
+    if company_var:
+        sku = cat.resolve_sku(row.get("oemCompanyModel") or row.get("model"), company_var)
+        if sku:
+            return _fields_from_sku(sku)
     orig_var = str(row.get("originalVariant") or row.get("availableVariant") or "").strip()
     orig_model = str(
         row.get("originalModel") or row.get("availableModel")
@@ -2203,11 +2507,12 @@ def _raw_sold_sku_fields(row):
 
 
 def chassis_billed_sku(row):
-    """Catalog SKU Coulson billed on this chassis.
+    """Catalog SKU billed on this chassis.
 
-    Uses this row only: the updated load body when Coulson converted the body,
-    otherwise the model and variant on the invoice. Another vehicle on the
-    same order is never a source.
+    Uses this row only: the customer tax-invoice body when that invoice amount
+    is another body's list price, otherwise the updated load body when Coulson
+    converted the body, otherwise the model and variant on the invoice.
+    Another vehicle on the same order is never a source.
     """
     if not row:
         return None
@@ -2631,6 +2936,10 @@ def _family_payload(lead, family):
 
 async def match_sold_for_lead(db, lead):
     """Unique remaining Sold row for this lead (chassis first, then mobile/name)."""
+    try:
+        await reconcile_customer_billed_bodies(db)
+    except Exception:
+        log.exception("Customer-billed body reconcile before sold match failed")
     rows = [r async for r in db.oem_sold.find({})]
     leads = await load_oem_billing_leads(db)
     occupied = occupied_chassis_numbers(leads, (lead or {}).get("leadId"))
@@ -2642,6 +2951,10 @@ async def match_sold_for_lead(db, lead):
 
 async def match_sold_family_for_lead(db, lead):
     """Pack-aware Sold match: one row for a single file, every unit for a pack."""
+    try:
+        await reconcile_customer_billed_bodies(db)
+    except Exception:
+        log.exception("Customer-billed body reconcile before sold family match failed")
     rows = [r async for r in db.oem_sold.find({})]
     leads = await load_oem_billing_leads(db)
     occupied = occupied_chassis_numbers(leads, (lead or {}).get("leadId"))
@@ -3076,6 +3389,10 @@ async def apply_sold_vehicle_ids_to_leads(db, *, on_body_adopted=None, on_varian
         "bodyUnitsFilled": 0,
         "bodyAdoptedIds": [],
     }
+    try:
+        await reconcile_customer_billed_bodies(db)
+    except Exception:
+        log.exception("Customer-billed body reconcile before lead attach failed")
     sold = [r async for r in db.oem_sold.find({})]
     if not sold:
         return stats
@@ -4307,6 +4624,10 @@ def classify_oem_billing(sold_rows, leads):
 
 async def list_oem_billing(db, leads=None):
     """Invoice List Created rows when we have them — that is the billed source."""
+    try:
+        await reconcile_customer_billed_bodies(db)
+    except Exception:
+        log.exception("Customer-billed body reconcile before OEM billing list failed")
     sold = [r async for r in db.oem_sold.find({})]
     invoices = [r async for r in db.oem_invoices.find({})]
     if invoices:

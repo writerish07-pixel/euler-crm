@@ -14838,6 +14838,13 @@ async def list_oem_billing(month: Optional[str] = None, year: Optional[str] = No
                            bucket: str = ""):
     """Monthly OEM Sold list joined to CRM leads."""
     period = _parse_period(month, year)
+    try:
+        await oem_sync.reconcile_customer_billed_bodies(db)
+        await oem_sync.adopt_customer_billed_bodies_on_leads(
+            db, on_body_adopted=_reprice_after_sold_body,
+            on_variants_corrected=_reprice_exact_variant_units)
+    except Exception:
+        logging.exception("OEM billing could not adopt customer-billed bodies")
     leads = await oem_sync.load_oem_billing_leads(db)
     rows = await oem_sync.list_oem_billing(db, leads)
     if bucket:
@@ -21415,6 +21422,13 @@ async def list_dealer_earnings(month: Optional[str] = None, year: Optional[str] 
             (delivery expected; MIS overwrites) + extras − dealer-funded
             benefit − unpayable OEM.
     """
+    try:
+        await oem_sync.reconcile_customer_billed_bodies(db)
+        await oem_sync.adopt_customer_billed_bodies_on_leads(
+            db, on_body_adopted=_reprice_after_sold_body,
+            on_variants_corrected=_reprice_exact_variant_units)
+    except Exception:
+        logging.exception("dealer earnings could not adopt customer-billed bodies")
     try:
         for lid in await chassis_cost.refresh_after_oem_sync(db):
             # Keep stored earnings in step with stamps; GET still live-computes below.
