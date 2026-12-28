@@ -797,7 +797,7 @@ async def delete_tranche(tranche_id: str, *, reason: str = "", revision: Optiona
             {"trancheId": tranche_id}, {"$set": {"pendingDeletion.audited": True}})
 
     await _db()[COLLECTION].delete_one({
-        "trancheId": tranche_id, "pendingDeletion.auditId": audit_id})
+        "trancheId": tranche_id, "pendingDeletion.auditId": pending["auditId"]})
     return {
         "ok": True,
         "trancheId": tranche_id,

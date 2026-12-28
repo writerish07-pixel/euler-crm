@@ -578,9 +578,11 @@ async def test_delete_trade_advance_reverses_only_its_adjustments(client):
     assert again.status_code == 404
 
     # The corrected Trade Advance can adjust the reopened file.
+    open_files = (await client.get("/api/trade-advances/open-files", params={"financer": bank})).json()
+    assert fa in [f["fileNumber"] for f in open_files]
     corrected = await client.post("/api/trade-advances", json={
         "financer": bank, "amount": 70000, "adjustFileNumbers": [fa],
-        "reviewedFileNumbers": [fa, fb]})
+        "reviewedFileNumbers": [f["fileNumber"] for f in open_files]})
     assert corrected.status_code == 200, corrected.text
     a = await server.db.finance.find_one({"fileNumber": fa})
     assert ta.effective_file_open(a) == 0
