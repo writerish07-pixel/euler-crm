@@ -344,7 +344,35 @@ function TradeAdvanceDrawModal({ financers, onClose, onDone }) {
     financer: options[0] || "", amount: "", drawnOn: todayISO(), reference: "",
   });
   const [busy, setBusy] = useState(false);
+  const [reviewFiles, setReviewFiles] = useState(null);
+  const [choices, setChoices] = useState({});
+  const [reviewError, setReviewError] = useState("");
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  const round = (n) => Math.round(n * 100) / 100;
+
+  const loadReview = async (financer) => {
+    const files = await get("/trade-advances/open-files", { financer });
+    if (!Array.isArray(files)) throw new Error("Could not load open finance files");
+    return files;
+  };
+
+  const save = async (files) => {
+    const financer = String(form.financer || "").trim();
+    const row = await post("/trade-advances", {
+      financer, amount: +form.amount, drawnOn: form.drawnOn, reference: form.reference,
+      adjustFileNumbers: files.filter((f) => choices[f.fileNumber] === true).map((f) => f.fileNumber),
+      reviewedFileNumbers: files.map((f) => f.fileNumber),
+    });
+    const back = Number(row?.backAdjusted) || 0;
+    const n = Number(row?.backAdjustedFiles) || 0;
+    if (back > 0) {
+      toast.success(`Trade Advance recorded — adjusted ${inr(back)} against ${n} open finance file${n === 1 ? "" : "s"}`);
+    } else {
+      toast.success("Trade Advance recorded");
+    }
+    onDone();
+  };
+
   const submit = async () => {
     if (busy) return;
     const financer = String(form.financer || "").trim();
@@ -352,22 +380,151 @@ function TradeAdvanceDrawModal({ financers, onClose, onDone }) {
     if (!form.amount || +form.amount <= 0) return toast.error("Enter a valid amount");
     setBusy(true);
     try {
-      const row = await post("/trade-advances", {
-        financer, amount: +form.amount, drawnOn: form.drawnOn, reference: form.reference,
-      });
-      const back = Number(row?.backAdjusted) || 0;
-      const n = Number(row?.backAdjustedFiles) || 0;
-      if (back > 0) {
-        toast.success(`Trade Advance recorded — adjusted ${inr(back)} against ${n} open finance file${n === 1 ? "" : "s"}`);
-      } else {
-        toast.success("Trade Advance recorded");
+      let files;
+      try {
+        files = await loadReview(financer);
+      } catch (e) {
+        toast.error(apiErrorMessage(e, "Could not load open finance files. Try again."));
+        setBusy(false);
+        return;
       }
-      onDone();
+      setChoices({});
+      setReviewError("");
+      if (files.length) {
+        setReviewFiles(files);
+        setBusy(false);
+        return;
+      }
+      await save([]);
     } catch (e) {
+      if (e?.response?.status === 409) {
+        try {
+          const files = await loadReview(financer);
+          if (files.length) {
+            setReviewFiles(files);
+            setChoices({});
+            setReviewError(apiErrorMessage(e, "Open finance files changed. Review the files again."));
+            setBusy(false);
+            return;
+          }
+        } catch (_) {
+          // Show the original error below.
+        }
+      }
       toast.error(apiErrorMessage(e, "Could not record Trade Advance"));
       setBusy(false);
     }
   };
+
+  const confirm = async () => {
+    if (busy || !reviewFiles) return;
+    setBusy(true);
+    try {
+      await save(reviewFiles);
+    } catch (e) {
+      if (e?.response?.status === 409) {
+        try {
+          const files = await loadReview(String(form.financer || "").trim());
+          setReviewFiles(files.length ? files : null);
+          setChoices({});
+          const message = apiErrorMessage(e, "Open finance files changed. Review the files again.");
+          setReviewError(message);
+          toast.error(message);
+          setBusy(false);
+          return;
+        } catch (_) {
+          setReviewFiles(null);
+          setChoices({});
+        }
+      }
+      toast.error(apiErrorMessage(e, "Could not record Trade Advance"));
+      setBusy(false);
+    }
+  };
+
+  if (reviewFiles) {
+    let remaining = round(+form.amount || 0);
+    const preview = reviewFiles.map((f) => {
+      const outstanding = Number(f.outstanding) || 0;
+      const yes = choices[f.fileNumber] === true;
+      const adjusted = yes ? round(Math.min(remaining, outstanding)) : 0;
+      remaining = round(remaining - adjusted);
+      return { ...f, yes, adjusted, after: round(outstanding - adjusted) };
+    });
+    const totalAdjusted = round((+form.amount || 0) - remaining);
+    const markAll = (value) => setChoices(
+      Object.fromEntries(reviewFiles.map((f) => [f.fileNumber, value])));
+    return (
+      <Modal onClose={() => { if (!busy) onClose(); }} width="max-w-3xl">
+        <div className="overflow-y-auto overscroll-contain p-6" data-testid="ta-adjust-review">
+          <h3 className="font-heading text-lg font-bold text-ink mb-1">Adjust open finance files?</h3>
+          <p className="text-sm text-ink-soft mb-4">
+            {form.financer} has open finance files. Choose Yes for each file to adjust against this
+            Trade Advance of {inr(+form.amount)}. Files marked No will remain outstanding with {form.financer}.
+          </p>
+          {reviewError ? <p role="alert" className="text-sm text-rose-700 mb-3">{reviewError}</p> : null}
+          <div className="flex flex-wrap gap-2 mb-3">
+            <Button type="button" variant="secondary" disabled={busy} onClick={() => markAll(true)} data-testid="ta-all-yes">All Yes</Button>
+            <Button type="button" variant="secondary" disabled={busy} onClick={() => markAll(false)} data-testid="ta-all-no">All No</Button>
+          </div>
+          <div className="overflow-x-auto border border-line rounded-lg">
+            <table className="w-full text-sm">
+              <thead className="bg-zinc-50 text-xs text-ink-soft">
+                <tr>
+                  <th className="text-left p-2">File / Customer</th>
+                  <th className="text-right p-2">Outstanding</th>
+                  <th className="text-center p-2">Adjust with TA</th>
+                  <th className="text-right p-2">TA adjustment</th>
+                  <th className="text-right p-2">Remaining outstanding</th>
+                </tr>
+              </thead>
+              <tbody>
+                {preview.map((f) => (
+                  <tr key={f.fileNumber} className="border-t border-line" data-testid={`ta-file-${f.fileNumber}`}>
+                    <td className="p-2">
+                      <div className="font-semibold">{f.fileNumber}</div>
+                      <div className="text-xs text-ink-soft">{f.customerName}</div>
+                    </td>
+                    <td className="p-2 text-right whitespace-nowrap">{inr(f.outstanding)}</td>
+                    <td className="p-2">
+                      <div className="flex justify-center gap-1" role="group" aria-label={`Adjust ${f.fileNumber} with Trade Advance`}>
+                        <Button type="button" variant={f.yes ? "primary" : "secondary"} aria-pressed={f.yes}
+                          disabled={busy} data-testid={`ta-yes-${f.fileNumber}`}
+                          onClick={() => setChoices((c) => ({ ...c, [f.fileNumber]: true }))}>Yes</Button>
+                        <Button type="button" variant={!f.yes ? "primary" : "secondary"} aria-pressed={!f.yes}
+                          disabled={busy} data-testid={`ta-no-${f.fileNumber}`}
+                          onClick={() => setChoices((c) => ({ ...c, [f.fileNumber]: false }))}>No</Button>
+                      </div>
+                    </td>
+                    <td className="p-2 text-right whitespace-nowrap">{inr(f.adjusted)}</td>
+                    <td className="p-2 text-right whitespace-nowrap">{inr(f.after)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="flex flex-wrap justify-between gap-2 mt-4 text-sm" data-testid="ta-adjust-summary">
+            <span>Total TA adjustment: <strong>{inr(totalAdjusted)}</strong></span>
+            <span>Remaining TA balance: <strong>{inr(remaining)}</strong></span>
+          </div>
+          {preview.some((f) => f.yes && f.after > 0.01) ? (
+            <p className="text-xs text-amber-700 mt-2">
+              This Trade Advance does not cover all selected files. Files are adjusted in the order shown, and any uncovered amount remains outstanding.
+            </p>
+          ) : null}
+          <div className="flex flex-wrap justify-end gap-2 mt-5">
+            <Button variant="secondary" onClick={onClose} disabled={busy}>Cancel</Button>
+            <Button variant="secondary" disabled={busy} data-testid="ta-review-back"
+              onClick={() => { setReviewFiles(null); setChoices({}); setReviewError(""); }}>Back</Button>
+            <Button data-testid="ta-confirm-draw-btn" onClick={confirm} disabled={busy}>
+              {busy ? "Saving…" : "Confirm and save"}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+    );
+  }
+
   return (
     <Modal onClose={onClose} width="max-w-lg">
       <div className="overflow-y-auto overscroll-contain p-6" data-testid="ta-draw-modal">
@@ -375,7 +532,7 @@ function TradeAdvanceDrawModal({ financers, onClose, onDone }) {
         <p className="text-xs text-ink-soft mb-4">
           Money the financer credited to the dealership (dealer OD). Due in 30 days from the drawn date.
           Use the same financer name as Finance receipts so auto-deduct matches.
-          If that financer already has open finance outstanding, this draw is adjusted against it immediately.
+          If that financer already has open finance outstanding, you can choose which files to adjust before saving.
         </p>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <Field label="Financer">

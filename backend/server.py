@@ -13342,6 +13342,9 @@ class TradeAdvanceIn(BaseModel):
     amount: float = 0.0
     drawnOn: Optional[str] = None
     reference: str = ""
+    # Omitted by existing API clients, which keep the previous automatic adjustment.
+    adjustFileNumbers: Optional[List[str]] = None
+    reviewedFileNumbers: Optional[List[str]] = None
 
 
 class TradeAdvanceRepayIn(BaseModel):
@@ -13358,21 +13361,40 @@ async def list_trade_advances(status: Optional[str] = None, financer: Optional[s
     return await ta.list_tranches(status=st, financer=financer)
 
 
+@api.get("/trade-advances/open-files", dependencies=[Depends(money_desk_only)])
+async def list_trade_advance_open_files(financer: str = ""):
+    """Open finance files of this financer that a new Trade Advance can adjust."""
+    import trade_advance as ta
+    return await ta.open_finance_files(financer)
+
+
 @api.post("/trade-advances", dependencies=[Depends(money_desk_only)])
 async def create_trade_advance(body: TradeAdvanceIn, act=Depends(actor)):
     """Record a new Trade Advance draw (e.g. Shriram ₹1 Cr)."""
     import trade_advance as ta
     try:
+        selection = {}
+        if body.adjustFileNumbers is not None:
+            selection = {
+                "adjust_file_numbers": body.adjustFileNumbers,
+                "reviewed_file_numbers": body.reviewedFileNumbers,
+            }
         row = await ta.create_tranche(
             financer=body.financer, amount=body.amount,
-            drawn_on=body.drawnOn, reference=body.reference, act=act)
+            drawn_on=body.drawnOn, reference=body.reference, act=act, **selection)
+    except ta.FinanceFilesChanged as e:
+        raise HTTPException(409, str(e))
     except ValueError as e:
         raise HTTPException(422, str(e))
-    await write_audit(act, "create", "trade-advance",
-                      new={"trancheId": row.get("trancheId"), "financer": row.get("financer"),
-                           "drawnAmount": row.get("drawnAmount"), "drawnOn": row.get("drawnOn"),
-                           "backAdjusted": row.get("backAdjusted"),
-                           "backAdjustedFiles": row.get("backAdjustedFiles")})
+    audit = {"trancheId": row.get("trancheId"), "financer": row.get("financer"),
+             "drawnAmount": row.get("drawnAmount"), "drawnOn": row.get("drawnOn"),
+             "backAdjusted": row.get("backAdjusted"),
+             "backAdjustedFiles": row.get("backAdjustedFiles")}
+    if body.adjustFileNumbers is not None:
+        stored = await db.trade_advances.find_one({"trancheId": row.get("trancheId")}) or {}
+        audit["approvedFileNumbers"] = stored.get("approvedFileNumbers") or []
+        audit["declinedFileNumbers"] = stored.get("declinedFileNumbers") or []
+    await write_audit(act, "create", "trade-advance", new=audit)
     return row
 
 
@@ -19403,7 +19425,7 @@ CRITICAL_ENDPOINTS = [
     ("POST", "/api/leads/{lead_id}/tally-pack/check"),
     ("GET", "/api/payments"), ("GET", "/api/oem-extra-support"),
     ("GET", "/api/finance"), ("POST", "/api/finance/{file_number}/receipt"),
-    ("GET", "/api/trade-advances"), ("POST", "/api/trade-advances"),
+    ("GET", "/api/trade-advances"), ("GET", "/api/trade-advances/open-files"), ("POST", "/api/trade-advances"),
     ("POST", "/api/trade-advances/{tranche_id}/repay"),
     ("GET", "/api/insurance"), ("POST", "/api/insurance"), ("POST", "/api/insurance/{entry_id}/receipt"),
     ("GET", "/api/insurance/agents-rollup"), ("GET", "/api/insurance/receipts"),
