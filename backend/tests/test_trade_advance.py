@@ -414,3 +414,102 @@ def test_documented_ta_templates_match_sender_variable_counts():
                 body = re.findall(r"```\n(.*?)```", sec, re.S)[0].strip()
                 assert not body.startswith("{{")
                 assert not body.endswith("}}")
+
+
+async def _open_finance(client, mobile, financer, amount):
+    lid = await _booked_lead(client, mobile)
+    pay = await client.post(f"/api/leads/{lid}/payments", json={
+        "amount": amount, "paymentMode": "Finance", "date": date.today().isoformat(),
+        "financerName": financer, "allowExcess": True,
+    })
+    assert pay.status_code == 200, pay.text
+    f = await server.db.finance.find_one({"leadId": lid})
+    assert f, pay.text
+    return lid, f["fileNumber"]
+
+
+@pytest.mark.asyncio
+async def test_draw_adjusts_only_selected_finance_files(client):
+    await server.db.trade_advances.delete_many({})
+    bank = "Selective Bank"
+    lid_a, fa = await _open_finance(client, "9811100301", bank, 100000)
+    lid_b, fb = await _open_finance(client, "9811100302", bank, 120000)
+    _, other = await _open_finance(client, "9811100303", "Other Selective Bank", 80000)
+    customer_before = (await server.db.leads.find_one({"leadId": lid_b})).get("customerOutstanding")
+
+    preview = await client.get("/api/trade-advances/open-files", params={"financer": bank})
+    assert preview.status_code == 200, preview.text
+    assert {f["fileNumber"] for f in preview.json()} == {fa, fb}
+    assert await server.db.trade_advances.count_documents({}) == 0
+
+    # A file of another financer cannot be selected.
+    bad = await client.post("/api/trade-advances", json={
+        "financer": bank, "amount": 500000, "adjustFileNumbers": [other],
+        "reviewedFileNumbers": [fa, fb]})
+    assert bad.status_code == 409, bad.text
+    assert await server.db.trade_advances.count_documents({}) == 0
+
+    draw = await client.post("/api/trade-advances", json={
+        "financer": bank, "amount": 500000, "adjustFileNumbers": [fa],
+        "reviewedFileNumbers": [fa, fb]})
+    assert draw.status_code == 200, draw.text
+    body = draw.json()
+    assert body["backAdjusted"] == 100000
+    assert body["backAdjustedFiles"] == 1
+    assert body["balance"] == 400000
+
+    a = await server.db.finance.find_one({"fileNumber": fa})
+    b = await server.db.finance.find_one({"fileNumber": fb})
+    assert ta.effective_file_open(a) == 0
+    assert ta.effective_file_open(b) == 120000
+    assert (await server.db.leads.find_one({"leadId": lid_b})).get("customerOutstanding") == customer_before
+
+    stored = await server.db.trade_advances.find_one({"trancheId": body["trancheId"]})
+    assert stored["approvedFileNumbers"] == [fa]
+    assert stored["declinedFileNumbers"] == [fb]
+
+    # A later receipt on the declined file does not use this TA.
+    later = await client.post(f"/api/leads/{lid_b}/payments", json={
+        "amount": 10000, "paymentMode": "Finance", "date": date.today().isoformat(),
+        "financerName": bank, "allowExcess": True,
+    })
+    assert later.status_code == 200, later.text
+    assert ce.num(later.json().get("tradeAdvanceAdjusted")) == 0
+    b = await server.db.finance.find_one({"fileNumber": fb})
+    assert ta.effective_file_open(b) == 130000
+
+    # A new finance file still consumes the remaining TA automatically.
+    lid_c, fc = await _open_finance(client, "9811100304", bank, 50000)
+    c = await server.db.finance.find_one({"fileNumber": fc})
+    assert ta.effective_file_open(c) == 0
+
+    # The declined file can be selected for a future TA.
+    future = await client.post("/api/trade-advances", json={
+        "financer": bank, "amount": 60000, "adjustFileNumbers": [fb],
+        "reviewedFileNumbers": [fb]})
+    assert future.status_code == 200, future.text
+    assert future.json()["backAdjusted"] == 60000
+    b = await server.db.finance.find_one({"fileNumber": fb})
+    assert ta.effective_file_open(b) == 70000
+
+
+@pytest.mark.asyncio
+async def test_draw_with_all_files_declined_and_changed_file_list(client):
+    await server.db.trade_advances.delete_many({})
+    bank = "Declined Bank"
+    _, fa = await _open_finance(client, "9811100311", bank, 90000)
+
+    stale = await client.post("/api/trade-advances", json={
+        "financer": bank, "amount": 200000, "adjustFileNumbers": [],
+        "reviewedFileNumbers": []})
+    assert stale.status_code == 409, stale.text
+    assert await server.db.trade_advances.count_documents({}) == 0
+
+    draw = await client.post("/api/trade-advances", json={
+        "financer": bank, "amount": 200000, "adjustFileNumbers": [],
+        "reviewedFileNumbers": [fa]})
+    assert draw.status_code == 200, draw.text
+    assert draw.json()["backAdjusted"] == 0
+    assert draw.json()["balance"] == 200000
+    a = await server.db.finance.find_one({"fileNumber": fa})
+    assert ta.effective_file_open(a) == 90000

@@ -103,8 +103,59 @@ async def list_open(financer: Optional[str] = None) -> list:
     return [r for r in rows if r.get("balance", 0) > 0.01]
 
 
+class FinanceFilesChanged(ValueError):
+    """The open finance files changed after the user reviewed them."""
+
+
+def _is_open_finance_for(f: dict, name: str) -> bool:
+    if str(f.get("financer") or "").strip().lower() != name:
+        return False
+    if str(f.get("status") or "") == "Received":
+        return False
+    return ce.round2(ce.num(f.get("fileOutstanding"))) > 0.01
+
+
+async def open_finance_files(financer: str) -> list:
+    """Open finance files of one financer with outstanding not yet covered by TA."""
+    name = str(financer or "").strip().lower()
+    if not name:
+        return []
+    files = await _db().finance.find({}).sort(
+        [("lastUpdated", 1), ("fileNumber", 1)]).to_list(1000)
+    candidates = [f for f in files if _is_open_finance_for(f, name)]
+    if not candidates:
+        return []
+    covered_by = {}
+    async for t in _db()[COLLECTION].find(
+            {"adjustments.0": {"$exists": True}}, {"adjustments": 1}):
+        for adj in (t.get("adjustments") or []):
+            fn = str(adj.get("financeFileNumber") or "").strip()
+            if fn:
+                covered_by[fn] = ce.round2(covered_by.get(fn, 0.0) + ce.num(adj.get("amount")))
+    out = []
+    for f in candidates:
+        fn = str(f.get("fileNumber") or "").strip()
+        outstanding = ce.round2(ce.num(f.get("fileOutstanding")))
+        covered = covered_by.get(fn, 0.0) if fn else 0.0
+        uncovered = ce.round2(max(0.0, outstanding - covered))
+        if uncovered <= 0.01:
+            continue
+        out.append({
+            "fileNumber": fn,
+            "leadId": f.get("leadId") or "",
+            "customerName": f.get("customerName") or "",
+            "financer": f.get("financer") or "",
+            "fileOutstanding": outstanding,
+            "taCoveredAmount": covered,
+            "outstanding": uncovered,
+        })
+    return out
+
+
 async def create_tranche(*, financer: str, amount: float, drawn_on: Optional[str] = None,
-                         reference: str = "", act: Optional[dict] = None) -> dict:
+                         reference: str = "", act: Optional[dict] = None,
+                         adjust_file_numbers: Optional[list] = None,
+                         reviewed_file_numbers: Optional[list] = None) -> dict:
     financer = str(financer or "").strip()
     amount = ce.round2(max(0.0, ce.num(amount)))
     if not financer:
@@ -114,6 +165,27 @@ async def create_tranche(*, financer: str, amount: float, drawn_on: Optional[str
     drawn = str(drawn_on or today_iso())[:10]
     if not _parse_day(drawn):
         raise ValueError("drawnOn must be YYYY-MM-DD")
+    selection = {}
+    if adjust_file_numbers is not None:
+        chosen = list(dict.fromkeys(str(fn or "").strip() for fn in adjust_file_numbers))
+        eligible = await open_finance_files(financer)
+        by_file = {f["fileNumber"]: f for f in eligible}
+        if reviewed_file_numbers is not None:
+            reviewed = {str(fn or "").strip() for fn in reviewed_file_numbers}
+            if any(fn not in reviewed for fn in by_file):
+                raise FinanceFilesChanged(
+                    "Open finance files changed. Review the files again before saving.")
+        if any(not fn or fn not in by_file for fn in chosen):
+            raise FinanceFilesChanged(
+                "A selected finance file is no longer open for this financer. Review the files again before saving.")
+        chosen_set = set(chosen)
+        declined = [f for f in eligible if f["fileNumber"] not in chosen_set]
+        selection = {
+            "selectiveAdjustment": True,
+            "approvedFileNumbers": chosen,
+            "declinedFileNumbers": [f["fileNumber"] for f in declined],
+            "declinedLeadIds": [f["leadId"] for f in declined if f.get("leadId")],
+        }
     tranche_id = f"TA{uuid.uuid4().hex[:10].upper()}"
     doc = {
         "trancheId": tranche_id,
@@ -126,6 +198,7 @@ async def create_tranche(*, financer: str, amount: float, drawn_on: Optional[str
         "status": STATUS_OPEN,
         "reference": str(reference or "").strip(),
         "adjustments": [],
+        **selection,
         "whatsappDay25SentOn": "",
         "whatsappLowBalanceSentOn": "",
         "createdAt": datetime.now(timezone.utc).isoformat(),
@@ -241,6 +314,8 @@ async def consume_existing_finance_for_tranche(tranche_id: str) -> dict:
         if not row or balance_of(row) <= 0.01:
             break
         fn = str(f.get("fileNumber") or "").strip()
+        if row.get("selectiveAdjustment") and fn not in (row.get("approvedFileNumbers") or []):
+            continue
         outstanding = ce.round2(ce.num(f.get("fileOutstanding")))
         covered = await _ta_covered_for_file(fn)
         uncovered = ce.round2(max(0.0, outstanding - covered))
@@ -342,6 +417,13 @@ async def consume_for_finance(*, financer: str, amount: float, lead_id: str = ""
         for row in await _open_fifo(financer, as_of=as_of):
             if left <= 0.01:
                 break
+            if row.get("selectiveAdjustment"):
+                fn = str(finance_file_number or "").strip()
+                if fn:
+                    if fn in (row.get("declinedFileNumbers") or []):
+                        continue
+                elif lead_id and lead_id in (row.get("declinedLeadIds") or []):
+                    continue
             bal = balance_of(row)
             take = ce.round2(min(bal, left))
             if take <= 0.01:
