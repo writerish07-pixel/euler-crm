@@ -653,7 +653,10 @@ function TradeAdvanceCard({ tick, onChanged, onOpenLead }) {
         <TradeAdvanceDeleteModal
           trancheId={deleteId}
           onClose={() => { setDeleteId(""); load(); onChanged?.(); }}
-          onDone={() => { setDeleteId(""); load(); onChanged?.(); }}
+          onDone={() => {
+            if (selectedTranche === deleteId) setSelectedTranche("");
+            setDeleteId(""); load(); onChanged?.();
+          }}
         />
       )}
     </Card>
