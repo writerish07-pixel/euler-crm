@@ -7,6 +7,8 @@ collection; they never change customer payable by themselves.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -67,6 +69,11 @@ def balance_of(doc: dict) -> float:
 def public_row(doc: dict, on: Optional[str] = None) -> dict:
     if not doc:
         return {}
+    if doc.get("pendingDeletion"):
+        return {
+            **public_row(doc["pendingDeletion"]["original"], on=on),
+            "status": "Deleting",
+        }
     bal = balance_of(doc)
     drawn_on = str(doc.get("drawnOn") or "")[:10]
     return {
@@ -390,7 +397,7 @@ async def _try_consume_one(row: dict, take: float, adj: dict) -> bool:
     fresh = await _db()[COLLECTION].find_one({"trancheId": row["trancheId"]})
     if fresh and balance_of(fresh) <= 0.01:
         await _db()[COLLECTION].update_one(
-            {"trancheId": row["trancheId"]},
+            {"trancheId": row["trancheId"], "pendingDeletion": {"$exists": False}},
             {"$set": {"status": STATUS_CLOSED, "closedAt": datetime.now(timezone.utc).isoformat(),
                       "closedReason": "consumed"}},
         )
@@ -472,7 +479,7 @@ async def _release_adjustments(rows: list, match_fn) -> float:
         # Optimistic: only if consumed still matches what we read.
         new_consumed = ce.round2(max(0.0, ce.num(row.get("consumed")) - give_back))
         res = await _db()[COLLECTION].update_one(
-            {"trancheId": row["trancheId"], "consumed": ce.num(row.get("consumed"))},
+            {"trancheId": row["trancheId"], "consumed": ce.num(row.get("consumed")), "pendingDeletion": {"$exists": False}},
             {"$set": {
                 "consumed": new_consumed,
                 "adjustments": keep,
@@ -497,7 +504,7 @@ async def _release_adjustments(rows: list, match_fn) -> float:
                 continue
             new_c = ce.round2(max(0.0, ce.num(fresh.get("consumed")) - give2))
             await _db()[COLLECTION].update_one(
-                {"trancheId": fresh["trancheId"]},
+                {"trancheId": fresh["trancheId"], "pendingDeletion": {"$exists": False}},
                 {"$set": {
                     "consumed": new_c, "adjustments": keep2,
                     "lastUpdated": datetime.now(timezone.utc).isoformat(),
@@ -602,7 +609,7 @@ async def release_for_file_amount(finance_file_number: str, amount: float) -> fl
                 break
             new_consumed = ce.round2(max(0.0, ce.num(fresh.get("consumed")) - give_back))
             res = await _db()[COLLECTION].update_one(
-                {"trancheId": fresh["trancheId"], "consumed": ce.num(fresh.get("consumed"))},
+                {"trancheId": fresh["trancheId"], "consumed": ce.num(fresh.get("consumed")), "pendingDeletion": {"$exists": False}},
                 {"$set": {
                     "consumed": new_consumed,
                     "adjustments": keep,
@@ -628,6 +635,8 @@ async def repay_tranche(tranche_id: str, amount: float, *, act: Optional[dict] =
         row = await _db()[COLLECTION].find_one({"trancheId": tranche_id})
         if not row:
             raise ValueError("Trade Advance tranche not found")
+        if row.get("pendingDeletion"):
+            raise ValueError("Trade Advance deletion is pending")
         bal = balance_of(row)
         if pay > bal + 0.01:
             raise ValueError(f"Repay ₹{pay} exceeds balance ₹{bal}")
@@ -636,6 +645,7 @@ async def repay_tranche(tranche_id: str, amount: float, *, act: Optional[dict] =
                 "trancheId": tranche_id,
                 "consumed": ce.num(row.get("consumed")),
                 "repaid": ce.num(row.get("repaid")),
+                "pendingDeletion": {"$exists": False},
             },
             {"$inc": {"repaid": pay}, "$set": {
                 "lastUpdated": datetime.now(timezone.utc).isoformat(),
@@ -647,13 +657,153 @@ async def repay_tranche(tranche_id: str, amount: float, *, act: Optional[dict] =
         fresh = await _db()[COLLECTION].find_one({"trancheId": tranche_id})
         if fresh and balance_of(fresh) <= 0.01:
             await _db()[COLLECTION].update_one(
-                {"trancheId": tranche_id},
+                {"trancheId": tranche_id, "pendingDeletion": {"$exists": False}},
                 {"$set": {"status": STATUS_CLOSED, "closedAt": datetime.now(timezone.utc).isoformat(),
                           "closedReason": "repaid"}},
             )
             fresh = await _db()[COLLECTION].find_one({"trancheId": tranche_id})
         return public_row(fresh)
     raise ValueError("Trade Advance was updated by someone else — retry the repay")
+
+
+class TradeAdvanceNotFound(ValueError):
+    pass
+
+
+class TradeAdvanceChanged(ValueError):
+    pass
+
+
+def _deletion_revision(row: dict) -> str:
+    data = {
+        "trancheId": row.get("trancheId"),
+        "financer": row.get("financer"),
+        "drawnAmount": row.get("drawnAmount"),
+        "consumed": row.get("consumed"),
+        "repaid": row.get("repaid"),
+        "adjustments": row.get("adjustments") or [],
+    }
+    return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _deletion_preview(row: dict) -> dict:
+    pending = row.get("pendingDeletion")
+    original = pending.get("original") if pending else row
+    adjustments = [dict(a) for a in (original.get("adjustments") or [])]
+    return {
+        **public_row(original),
+        "adjustments": adjustments,
+        "reversedAmount": ce.round2(sum(ce.num(a.get("amount")) for a in adjustments)),
+        "revision": _deletion_revision(original),
+        "deletionPending": bool(pending),
+    }
+
+
+async def deletion_preview(tranche_id: str) -> dict:
+    row = await _db()[COLLECTION].find_one({"trancheId": tranche_id})
+    if not row:
+        raise TradeAdvanceNotFound("Trade Advance tranche not found")
+    return _deletion_preview(row)
+
+
+async def _reverse_payment_ta_metadata(tranche_id: str):
+    """Remove this TA's adjustment from payment metadata; keep every payment."""
+    query = {"$or": [
+        {"tradeAdvanceTrancheId": tranche_id},
+        {"tradeAdvanceSplits.trancheId": tranche_id},
+    ]}
+    payments = await _db().payments.find(query).to_list(None)
+    for p in payments:
+        splits = list(p.get("tradeAdvanceSplits") or [])
+        if splits:
+            remaining = [s for s in splits if s.get("trancheId") != tranche_id]
+            removed = ce.round2(sum(
+                ce.num(s.get("amount")) for s in splits if s.get("trancheId") == tranche_id))
+            adjusted = ce.round2(max(0.0, ce.num(p.get("tradeAdvanceAdjusted")) - removed))
+            if not remaining:
+                adjusted = 0.0
+        else:
+            remaining = []
+            adjusted = 0.0
+        await _db().payments.update_one({"_id": p["_id"]}, {"$set": {
+            "tradeAdvanceAdjusted": adjusted,
+            "tradeAdvanceTrancheId": (remaining[0].get("trancheId") or "") if remaining else "",
+            "tradeAdvanceSplits": remaining,
+        }})
+
+
+async def delete_tranche(tranche_id: str, *, reason: str = "", revision: Optional[str] = None,
+                         act: Optional[dict] = None) -> dict:
+    """Delete a wrongly recorded TA and reverse only the adjustments made by it."""
+    import server
+
+    row = await _db()[COLLECTION].find_one({"trancheId": tranche_id})
+    if not row:
+        raise TradeAdvanceNotFound("Trade Advance tranche not found")
+
+    if not row.get("pendingDeletion"):
+        if revision and revision != _deletion_revision(row):
+            raise TradeAdvanceChanged(
+                "This Trade Advance changed. Review its adjustments again before deleting.")
+        original = {k: v for k, v in row.items() if k != "_id"}
+        snapshot = {"trancheId": tranche_id, "pendingDeletion": {"$exists": False}}
+        for key in ("consumed", "repaid", "adjustments", "status"):
+            snapshot[key] = row[key] if key in row else {"$exists": False}
+        now = datetime.now(timezone.utc).isoformat()
+        res = await _db()[COLLECTION].update_one(snapshot, {"$set": {
+            "status": "Deleting",
+            "consumed": 0.0,
+            "adjustments": [],
+            "lastUpdated": now,
+            "pendingDeletion": {
+                "original": original,
+                "reason": str(reason or "").strip(),
+                "actor": dict(act or {}),
+                "at": now,
+                "auditId": f"AUD{uuid.uuid4().hex[:14]}",
+            },
+        }})
+        if not res.modified_count:
+            raise TradeAdvanceChanged(
+                "This Trade Advance changed. Review its adjustments again before deleting.")
+        row = await _db()[COLLECTION].find_one({"trancheId": tranche_id})
+        if not row:
+            raise TradeAdvanceNotFound("Trade Advance tranche not found")
+
+    pending = row["pendingDeletion"]
+    original = pending["original"]
+    preview = _deletion_preview(row)
+    files = list(dict.fromkeys(
+        str(a.get("financeFileNumber") or "").strip()
+        for a in (original.get("adjustments") or [])
+        if str(a.get("financeFileNumber") or "").strip()
+    ))
+    for fn in files:
+        await sync_file_ta_cover(fn)
+    await _reverse_payment_ta_metadata(tranche_id)
+
+    if not pending.get("audited"):
+        await server.write_audit(
+            pending.get("actor") or {}, "delete", "trade-advance",
+            old=original,
+            new={
+                "trancheId": tranche_id,
+                "reason": pending.get("reason") or "",
+                "reversedAmount": preview["reversedAmount"],
+                "reversedFiles": files,
+            },
+        )
+        await _db()[COLLECTION].update_one(
+            {"trancheId": tranche_id}, {"$set": {"pendingDeletion.audited": True}})
+
+    await _db()[COLLECTION].delete_one({
+        "trancheId": tranche_id, "pendingDeletion.auditId": audit_id})
+    return {
+        "ok": True,
+        "trancheId": tranche_id,
+        "reversedAmount": preview["reversedAmount"],
+        "reversedFiles": files,
+    }
 
 
 def format_open_summary(rows: list) -> str:

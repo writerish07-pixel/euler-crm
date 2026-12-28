@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState, useCallback } from "react";
+import React, { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { Landmark } from "lucide-react";
@@ -270,14 +270,139 @@ export default function Finance() {
   );
 }
 
+function TradeAdvanceDeleteModal({ trancheId, onClose, onDone }) {
+  const [preview, setPreview] = useState(null);
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const path = `/trade-advances/${encodeURIComponent(trancheId)}`;
+
+  const loadPreview = useCallback(async () => {
+    try {
+      setPreview(await get(`${path}/delete-preview`));
+    } catch (e) {
+      setPreview(null);
+      setError(apiErrorMessage(e, "Could not load Trade Advance adjustments"));
+    }
+  }, [path]);
+
+  useEffect(() => { loadPreview(); }, [loadPreview]);
+
+  const submit = async () => {
+    if (busy || !preview) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await post(`${path}/delete`, {
+        reason: reason.trim(), revision: preview.revision,
+      }, { retry: false });
+      const reversed = Number(result?.reversedAmount) || 0;
+      toast.success(reversed > 0
+        ? `Trade Advance deleted — reversed ${inr(reversed)} of adjustments`
+        : "Trade Advance deleted");
+      onDone();
+    } catch (e) {
+      const message = apiErrorMessage(e, "Could not delete Trade Advance");
+      setError(message);
+      if (e?.response?.status === 409) {
+        setPreview(null);
+        await loadPreview();
+      }
+      setBusy(false);
+    }
+  };
+
+  const adjustments = preview?.adjustments || [];
+  return (
+    <Modal onClose={() => { if (!busy) onClose(); }} width="max-w-2xl">
+      <div className="overflow-y-auto overscroll-contain p-6" data-testid="ta-delete-modal">
+        <h3 className="font-heading text-lg font-bold text-ink mb-1">Delete Trade Advance?</h3>
+        {error ? <p role="alert" className="text-sm text-rose-700 mb-3">{error}</p> : null}
+        {!preview && !error ? <p className="text-sm text-ink-soft">Loading adjustments…</p> : null}
+        {preview && (
+          <>
+            <p className="text-sm text-ink mb-3">
+              <strong>{preview.financer}</strong> · {inr(preview.drawnAmount)} · drawn {fmtDate(preview.drawnOn)}
+              {preview.reference ? ` · ${preview.reference}` : ""}
+            </p>
+            {adjustments.length > 0 ? (
+              <>
+                <p className="text-sm text-ink-soft mb-3">
+                  Deleting this Trade Advance will reverse {inr(preview.reversedAmount)} of adjustments.
+                  Those amounts will become outstanding again with the financer, unless the finance file
+                  has already been received or settled.
+                </p>
+                <div className="overflow-x-auto border border-line rounded-lg mb-3">
+                  <table className="w-full text-sm">
+                    <thead className="bg-zinc-50 text-xs text-ink-soft">
+                      <tr>
+                        <th className="text-left p-2">File / Lead</th>
+                        <th className="text-left p-2">Customer</th>
+                        <th className="text-right p-2">Adjustment to reverse</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {adjustments.map((a, i) => (
+                        <tr key={i} className="border-t border-line">
+                          <td className="p-2">{a.financeFileNumber || a.leadId || "—"}</td>
+                          <td className="p-2">{a.customerName || "—"}</td>
+                          <td className="p-2 text-right whitespace-nowrap">{inr(a.amount)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            ) : (
+              <p className="text-sm text-ink-soft mb-3">This Trade Advance has no adjustments to reverse.</p>
+            )}
+            {Number(preview.repaid) > 0 ? (
+              <p className="text-sm text-amber-700 mb-3">
+                This Trade Advance has {inr(preview.repaid)} recorded as repaid. Deleting it will also remove that repayment record.
+              </p>
+            ) : null}
+            <p className="text-xs text-ink-soft mb-4">
+              Customer payments and adjustments from other Trade Advances will stay as they are.
+            </p>
+            <Field label="Reason (optional)">
+              <Input data-testid="ta-delete-reason" value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                placeholder="Wrong amount or wrong financer" disabled={busy || preview.deletionPending} />
+            </Field>
+          </>
+        )}
+        <div className="flex justify-end gap-2 mt-5">
+          <Button variant="secondary" onClick={onClose} disabled={busy} data-testid="ta-delete-cancel">Cancel</Button>
+          <Button variant="danger" onClick={submit} disabled={busy || !preview} data-testid="ta-confirm-delete-btn">
+            {busy ? "Deleting…" : "Delete and reverse adjustments"}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 function TradeAdvanceCard({ tick, onChanged }) {
+  const { isOwner } = useAuth();
   const [rows, setRows] = useState([]);
   const [financers, setFinancers] = useState([]);
   const [draw, setDraw] = useState(false);
   const [repayId, setRepayId] = useState("");
+  const [deleteId, setDeleteId] = useState("");
+  const [showClosed, setShowClosed] = useState(false);
+  const loadSeq = useRef(0);
   const load = useCallback(() => {
-    get("/trade-advances", { status: "Open" }).then(setRows).catch(() => setRows([]));
-  }, []);
+    const seq = ++loadSeq.current;
+    const request = isOwner
+      ? Promise.all([
+          get("/trade-advances", { status: showClosed ? "Closed" : "Open" }),
+          get("/trade-advances", { status: "Deleting" }),
+        ]).then(([main, pending]) => showClosed ? main : [...main, ...pending])
+      : get("/trade-advances", { status: "Open" });
+    request
+      .then((data) => { if (seq === loadSeq.current) setRows(data); })
+      .catch(() => { if (seq === loadSeq.current) setRows([]); });
+  }, [isOwner, showClosed]);
   useEffect(() => { load(); }, [load, tick]);
   useEffect(() => {
     get("/masters").then((m) => setFinancers(m?.financers || [])).catch(() => setFinancers([]));
@@ -293,9 +418,17 @@ function TradeAdvanceCard({ tick, onChanged }) {
             cover that file&apos;s open amount (not cash Disbursed). WhatsApp daily at 10:30 IST.
           </p>
         </div>
-        <Button data-testid="ta-record-draw-btn" onClick={() => setDraw(true)}>
-          Record TA draw
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          {isOwner && (
+            <Button variant="secondary" data-testid="ta-toggle-closed"
+              onClick={() => { setRows([]); setShowClosed((v) => !v); }}>
+              {showClosed ? "Show open TA" : "Show closed TA"}
+            </Button>
+          )}
+          <Button data-testid="ta-record-draw-btn" onClick={() => setDraw(true)}>
+            Record TA draw
+          </Button>
+        </div>
       </div>
       <Table
         rowKey="trancheId"
@@ -312,13 +445,24 @@ function TradeAdvanceCard({ tick, onChanged }) {
             <span className={r.daysLeft <= 5 ? "text-red-600 font-semibold" : ""}>{r.daysLeft}</span>
           ) },
           { key: "actions", label: "", render: (r) => (
-            <Button variant="secondary" className="!py-1 !px-2 text-xs"
-              data-testid={`ta-repay-${r.trancheId}`}
-              onClick={() => setRepayId(r.trancheId)}>Clear / repay</Button>
+            <div className="flex flex-wrap gap-1">
+              {r.status !== "Closed" && r.status !== "Deleting" && (
+                <Button variant="secondary" className="!py-1 !px-2 text-xs"
+                  data-testid={`ta-repay-${r.trancheId}`}
+                  onClick={() => setRepayId(r.trancheId)}>Clear / repay</Button>
+              )}
+              {isOwner && (
+                <Button variant="secondary" className="!py-1 !px-2 text-xs !text-red-600"
+                  data-testid={`ta-delete-${r.trancheId}`}
+                  onClick={() => setDeleteId(r.trancheId)}>
+                  {r.status === "Deleting" ? "Retry delete" : "Delete"}
+                </Button>
+              )}
+            </div>
           ) },
         ]}
         rows={rows}
-        empty="No open Trade Advance — record a draw when the financer credits the dealer"
+        empty={showClosed ? "No closed Trade Advance" : "No open Trade Advance — record a draw when the financer credits the dealer"}
       />
       {draw && (
         <TradeAdvanceDrawModal
@@ -332,6 +476,13 @@ function TradeAdvanceCard({ tick, onChanged }) {
           tranche={rows.find((r) => r.trancheId === repayId)}
           onClose={() => setRepayId("")}
           onDone={() => { setRepayId(""); load(); onChanged?.(); }}
+        />
+      )}
+      {deleteId && isOwner && (
+        <TradeAdvanceDeleteModal
+          trancheId={deleteId}
+          onClose={() => { setDeleteId(""); load(); onChanged?.(); }}
+          onDone={() => { setDeleteId(""); load(); onChanged?.(); }}
         />
       )}
     </Card>

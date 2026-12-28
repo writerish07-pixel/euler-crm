@@ -13412,6 +13412,40 @@ async def repay_trade_advance(tranche_id: str, body: TradeAdvanceRepayIn, act=De
     return row
 
 
+class TradeAdvanceDeleteIn(BaseModel):
+    reason: str = ""
+    revision: Optional[str] = None
+
+
+@api.get("/trade-advances/{tranche_id}/delete-preview", dependencies=[Depends(owner_only)])
+async def preview_delete_trade_advance(tranche_id: str):
+    """Show the adjustments that deleting this Trade Advance will reverse."""
+    import trade_advance as ta
+    try:
+        return await ta.deletion_preview(tranche_id)
+    except ta.TradeAdvanceNotFound as e:
+        raise HTTPException(404, str(e))
+
+
+@api.post("/trade-advances/{tranche_id}/delete", dependencies=[Depends(owner_only)])
+async def delete_trade_advance(tranche_id: str, body: TradeAdvanceDeleteIn, act=Depends(actor)):
+    """Owner-only. Delete a wrongly recorded Trade Advance and reverse its adjustments."""
+    import trade_advance as ta
+    try:
+        result = await ta.delete_tranche(
+            tranche_id, reason=body.reason, revision=body.revision, act=act)
+    except ta.TradeAdvanceNotFound as e:
+        raise HTTPException(404, str(e))
+    except ta.TradeAdvanceChanged as e:
+        raise HTTPException(409, str(e))
+    if result.get("reversedFiles"):
+        try:
+            await rebuild_finance_views()
+        except Exception:
+            logging.exception("finance views rebuild after deleting Trade Advance %s failed", tranche_id)
+    return result
+
+
 def _decorate_finance_file(f):
     """Add TA cover + effective open for desk views. Never invents financer receipts."""
     import trade_advance as ta
@@ -19427,6 +19461,8 @@ CRITICAL_ENDPOINTS = [
     ("GET", "/api/finance"), ("POST", "/api/finance/{file_number}/receipt"),
     ("GET", "/api/trade-advances"), ("GET", "/api/trade-advances/open-files"), ("POST", "/api/trade-advances"),
     ("POST", "/api/trade-advances/{tranche_id}/repay"),
+    ("GET", "/api/trade-advances/{tranche_id}/delete-preview"),
+    ("POST", "/api/trade-advances/{tranche_id}/delete"),
     ("GET", "/api/insurance"), ("POST", "/api/insurance"), ("POST", "/api/insurance/{entry_id}/receipt"),
     ("GET", "/api/insurance/agents-rollup"), ("GET", "/api/insurance/receipts"),
     ("GET", "/api/insurance-agents"), ("POST", "/api/insurance-agents"),
