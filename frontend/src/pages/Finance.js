@@ -129,7 +129,7 @@ export default function Finance() {
       <PeriodBar month={period.month} year={period.year} onChange={period.onChange} />
 
       {isMoneyDesk && (
-        <TradeAdvanceCard tick={taTick} onChanged={() => setTaTick((n) => n + 1)} />
+        <TradeAdvanceCard tick={taTick} onChanged={() => { setTaTick((n) => n + 1); load(); }} />
       )}
 
       {byFinancer.length > 0 && (
