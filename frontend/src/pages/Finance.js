@@ -374,7 +374,7 @@ function TradeAdvanceDeleteModal({ trancheId, onClose, onDone }) {
         <div className="flex justify-end gap-2 mt-5">
           <Button variant="secondary" onClick={onClose} disabled={busy} data-testid="ta-delete-cancel">Cancel</Button>
           <Button variant="danger" onClick={submit} disabled={busy || !preview} data-testid="ta-confirm-delete-btn">
-            {busy ? "Deleting…" : "Delete and reverse adjustments"}
+            {busy ? "Deleting…" : "Delete Trade Advance"}
           </Button>
         </div>
       </div>
