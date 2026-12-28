@@ -668,3 +668,56 @@ async def test_delete_trade_advance_is_owner_only_and_resumes(client, monkeypatc
     f = await server.db.finance.find_one({"fileNumber": fn})
     assert ta.effective_file_open(f) == 50000
     assert await server.db.trade_advances.find_one({"trancheId": tid}) is None
+
+
+@pytest.mark.asyncio
+async def test_adjusted_files_list_by_financer(client):
+    await server.db.trade_advances.delete_many({})
+    bank = "Adjusted List Bank"
+    lid_a, fa = await _open_finance(client, "9811100501", bank, 100000)
+    _, fb = await _open_finance(client, "9811100502", bank, 80000)
+    _, fo = await _open_finance(client, "9811100503", "Adjusted Other Bank", 40000)
+
+    first = (await client.post("/api/trade-advances", json={
+        "financer": bank, "amount": 60000, "adjustFileNumbers": [fa],
+        "reviewedFileNumbers": [fa, fb]})).json()
+    second = (await client.post("/api/trade-advances", json={
+        "financer": bank.upper(), "amount": 50000, "adjustFileNumbers": [fa],
+        "reviewedFileNumbers": [fa, fb]})).json()
+    other = (await client.post("/api/trade-advances", json={
+        "financer": "Adjusted Other Bank", "amount": 40000, "adjustFileNumbers": [fo],
+        "reviewedFileNumbers": [fo]})).json()
+
+    before = await server.db.trade_advances.find({}).to_list(None)
+    r = await client.get("/api/trade-advances/adjusted-files")
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert {(x["fileNumber"], x["trancheId"], x["adjustedAmount"]) for x in data["rows"]} == {
+        (fa, first["trancheId"], 60000),
+        (fa, second["trancheId"], 40000),
+        (fo, other["trancheId"], 40000),
+    }
+    assert all(x["leadId"] == lid_a for x in data["rows"] if x["fileNumber"] == fa)
+    summary = next(f for f in data["financers"] if f["financer"].lower() == bank.lower())
+    assert summary["fileCount"] == 1
+    assert summary["adjustedAmount"] == 100000
+    assert await server.db.trade_advances.find({}).to_list(None) == before
+
+    deleted = await client.post(f"/api/trade-advances/{first['trancheId']}/delete", json={})
+    assert deleted.status_code == 200, deleted.text
+    data = (await client.get("/api/trade-advances/adjusted-files")).json()
+    assert {x["trancheId"] for x in data["rows"]} == {second["trancheId"], other["trancheId"]}
+    assert next(x for x in data["rows"] if x["fileNumber"] == fa)["remaining"] == 60000
+
+    email = "ta-exec-adjusted@euler.com"
+    await AUTH_DB.users.update_one(
+        {"email": email},
+        {"$set": {"email": email, "name": "TA Executive", "role": "executive",
+                  "userId": "ta-exec-adjusted",
+                  "passwordHash": server.authmod.hash_password(OWNER_PASSWORD)}},
+        upsert=True)
+    login = await client.post("/api/auth/login", json={"email": email, "password": OWNER_PASSWORD})
+    assert login.status_code == 200, login.text
+    denied = await client.get("/api/trade-advances/adjusted-files",
+                              headers={"Authorization": f"Bearer {login.json()['token']}"})
+    assert denied.status_code == 403

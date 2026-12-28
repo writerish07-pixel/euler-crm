@@ -129,7 +129,7 @@ export default function Finance() {
       <PeriodBar month={period.month} year={period.year} onChange={period.onChange} />
 
       {isMoneyDesk && (
-        <TradeAdvanceCard tick={taTick} onChanged={() => { setTaTick((n) => n + 1); load(); }} />
+        <TradeAdvanceCard tick={taTick} onOpenLead={openLead} onChanged={() => { setTaTick((n) => n + 1); load(); }} />
       )}
 
       {byFinancer.length > 0 && (
@@ -382,8 +382,143 @@ function TradeAdvanceDeleteModal({ trancheId, onClose, onDone }) {
   );
 }
 
-function TradeAdvanceCard({ tick, onChanged }) {
+function TradeAdvanceAdjustedFiles({ financers, refreshKey, selectedFinancer, setSelectedFinancer,
+                                      selectedTranche, setSelectedTranche, onOpenLead }) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const [search, setSearch] = useState("");
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setError("");
+    setData(null);
+    get("/trade-advances/adjusted-files")
+      .then((d) => { if (!cancelled) setData(d); })
+      .catch((e) => {
+        if (!cancelled) setError(apiErrorMessage(e, "Could not load files adjusted against Trade Advance"));
+      });
+    return () => { cancelled = true; };
+  }, [refreshKey, retry]);
+
+  const norm = (v) => String(v || "").trim().toLowerCase();
+  const options = useMemo(() => {
+    const map = new Map();
+    [...(data?.financers || []).map((f) => f.financer), ...(financers || [])].forEach((f) => {
+      const key = norm(f);
+      if (key && !map.has(key)) map.set(key, String(f).trim());
+    });
+    return [...map.entries()].sort((a, b) => a[1].localeCompare(b[1]));
+  }, [data, financers]);
+
+  const financerRows = (data?.rows || []).filter(
+    (r) => !selectedFinancer || norm(r.financer) === selectedFinancer);
+  const tranches = useMemo(() => {
+    const map = new Map();
+    (data?.rows || []).forEach((r) => {
+      if (!selectedFinancer || norm(r.financer) === selectedFinancer) {
+        if (!map.has(r.trancheId)) map.set(r.trancheId, r);
+      }
+    });
+    return [...map.values()];
+  }, [data, selectedFinancer]);
+
+  const term = norm(search);
+  const visible = financerRows.filter((r) => {
+    if (selectedTranche && r.trancheId !== selectedTranche) return false;
+    if (!term) return true;
+    return [r.fileNumber, r.leadId, r.customerName, r.financer, r.reference, r.trancheId]
+      .some((v) => norm(v).includes(term));
+  });
+  const total = Math.round(visible.reduce((sum, r) => sum + (Number(r.adjustedAmount) || 0), 0) * 100) / 100;
+  const fileCount = new Set(visible.map((r) => r.fileNumber || r.leadId || r.id)).size;
+
+  const summaries = (data?.financers || []).filter((f) => f.fileCount > 0);
+
+  return (
+    <div data-testid="ta-adjusted-files">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-3">
+        <Field label="Financer">
+          <Select data-testid="ta-adjusted-financer" value={selectedFinancer}
+            onChange={(e) => { setSelectedFinancer(e.target.value); setSelectedTranche(""); }}>
+            <option value="">All financers</option>
+            {options.map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+          </Select>
+        </Field>
+        <Field label="Trade Advance">
+          <Select data-testid="ta-adjusted-tranche" value={selectedTranche}
+            onChange={(e) => setSelectedTranche(e.target.value)}>
+            <option value="">All Trade Advances</option>
+            {tranches.map((r) => (
+              <option key={r.trancheId} value={r.trancheId}>
+                {r.financer} · {inr(r.drawnAmount)} · {fmtDate(r.drawnOn)}{r.reference ? ` · ${r.reference}` : ""}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        <Field label="Search">
+          <Input data-testid="ta-adjusted-search" value={search} onChange={(e) => setSearch(e.target.value)}
+            placeholder="File #, lead or customer" />
+        </Field>
+      </div>
+
+      {error ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-rose-700">
+          <span>{error}</span>
+          <Button variant="secondary" onClick={() => setRetry((n) => n + 1)}>Retry</Button>
+        </div>
+      ) : !data ? (
+        <p className="text-sm text-ink-soft py-4">Loading adjusted files…</p>
+      ) : (
+        <>
+          {!selectedFinancer && summaries.length > 0 && (
+            <div className="flex flex-wrap gap-2 mb-3" data-testid="ta-adjusted-financer-summary">
+              {summaries.map((f) => (
+                <Button key={norm(f.financer)} variant="secondary" className="!py-1 !px-2 text-xs"
+                  data-testid={`ta-adjusted-by-${f.financer}`}
+                  onClick={() => { setSelectedFinancer(norm(f.financer)); setSelectedTranche(""); }}>
+                  {f.financer}: {f.fileCount} file{f.fileCount === 1 ? "" : "s"} · {inr(f.adjustedAmount)}
+                </Button>
+              ))}
+            </div>
+          )}
+          <div className="flex flex-wrap justify-between gap-2 mb-2 text-sm" data-testid="ta-adjusted-summary">
+            <span>{fileCount} file{fileCount === 1 ? "" : "s"} adjusted</span>
+            <span>Total adjusted against TA: <strong>{inr(total)}</strong></span>
+          </div>
+          <Table
+            rowKey="id"
+            rows={visible}
+            empty="No files adjusted against Trade Advance for this selection"
+            columns={[
+              { key: "financer", label: "Financer", render: (r) => <Badge tone="bg-indigo-50 text-indigo-700 ring-indigo-600/20">{r.financer}</Badge> },
+              { key: "fileNumber", label: "File #", mono: true, render: (r) => r.fileNumber || "—" },
+              { key: "leadId", label: "Lead", render: (r) => <LeadLink leadId={r.leadId} onOpen={onOpenLead} /> },
+              { key: "customerName", label: "Customer", render: (r) => r.customerName || "—" },
+              { key: "trancheId", label: "Trade Advance", render: (r) => (
+                <div>
+                  <div>{inr(r.drawnAmount)} · {fmtDate(r.drawnOn)}</div>
+                  <div className="text-xs text-ink-soft">{r.reference || r.trancheId}</div>
+                </div>
+              ) },
+              { key: "adjustedOn", label: "Adjusted on", render: (r) => fmtDate(r.adjustedOn) },
+              { key: "adjustedAmount", label: "TA adjusted", align: "right", mono: true, render: (r) => inr(r.adjustedAmount) },
+              { key: "remaining", label: "File remaining", align: "right", mono: true,
+                render: (r) => r.remaining == null ? "—" : inr(r.remaining) },
+            ]}
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
+function TradeAdvanceCard({ tick, onChanged, onOpenLead }) {
   const { isOwner } = useAuth();
+  const [tab, setTab] = useState("draws");
+  const [selectedFinancer, setSelectedFinancer] = useState("");
+  const [selectedTranche, setSelectedTranche] = useState("");
+  const [refreshKey, setRefreshKey] = useState(0);
   const [rows, setRows] = useState([]);
   const [financers, setFinancers] = useState([]);
   const [draw, setDraw] = useState(false);
@@ -393,6 +528,7 @@ function TradeAdvanceCard({ tick, onChanged }) {
   const loadSeq = useRef(0);
   const load = useCallback(() => {
     const seq = ++loadSeq.current;
+    setRefreshKey((n) => n + 1);
     const request = isOwner
       ? Promise.all([
           get("/trade-advances", { status: showClosed ? "Closed" : "Open" }),
@@ -419,7 +555,7 @@ function TradeAdvanceCard({ tick, onChanged }) {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {isOwner && (
+          {isOwner && tab === "draws" && (
             <Button variant="secondary" data-testid="ta-toggle-closed"
               onClick={() => { setRows([]); setShowClosed((v) => !v); }}>
               {showClosed ? "Show open TA" : "Show closed TA"}
@@ -430,12 +566,46 @@ function TradeAdvanceCard({ tick, onChanged }) {
           </Button>
         </div>
       </div>
+      <div className="flex flex-wrap gap-2 my-3" role="tablist" aria-label="Trade Advance views">
+        {[["draws", "Trade Advances"], ["adjusted", "Adjusted files"]].map(([key, label]) => (
+          <button key={key} type="button" role="tab" aria-selected={tab === key}
+            data-testid={`ta-tab-${key}`}
+            onClick={() => setTab(key)}
+            className={`px-3 py-1.5 text-sm rounded-md ${tab === key ? "bg-cobalt text-white" : "bg-white text-ink ring-1 ring-inset ring-line"}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {tab === "adjusted" ? (
+        <TradeAdvanceAdjustedFiles
+          financers={financers}
+          refreshKey={refreshKey}
+          selectedFinancer={selectedFinancer}
+          setSelectedFinancer={setSelectedFinancer}
+          selectedTranche={selectedTranche}
+          setSelectedTranche={setSelectedTranche}
+          onOpenLead={onOpenLead}
+        />
+      ) : (
       <Table
         rowKey="trancheId"
         columns={[
           { key: "financer", label: "Financer", render: (r) => <Badge tone="bg-indigo-50 text-indigo-700 ring-indigo-600/20">{r.financer}</Badge> },
           { key: "drawnAmount", label: "Drawn", align: "right", mono: true, render: (r) => inr(r.drawnAmount) },
-          { key: "consumed", label: "Consumed", align: "right", mono: true, render: (r) => inr(r.consumed) },
+          { key: "consumed", label: "Consumed", align: "right", mono: true, render: (r) => (
+            Number(r.consumed) > 0 && r.status !== "Deleting" ? (
+              <button type="button" className="text-cobalt underline underline-offset-2"
+                title="View files adjusted against this Trade Advance"
+                data-testid={`ta-view-files-${r.trancheId}`}
+                onClick={() => {
+                  setSelectedFinancer(String(r.financer || "").trim().toLowerCase());
+                  setSelectedTranche(r.trancheId);
+                  setTab("adjusted");
+                }}>
+                {inr(r.consumed)}
+              </button>
+            ) : inr(r.consumed)
+          ) },
           { key: "balance", label: "Balance", align: "right", mono: true, render: (r) => (
             <span className={r.balance < 1000000 ? "text-amber-700 font-semibold" : ""}>{inr(r.balance)}</span>
           ) },
@@ -464,6 +634,7 @@ function TradeAdvanceCard({ tick, onChanged }) {
         rows={rows}
         empty={showClosed ? "No closed Trade Advance" : "No open Trade Advance — record a draw when the financer credits the dealer"}
       />
+      )}
       {draw && (
         <TradeAdvanceDrawModal
           financers={financers}

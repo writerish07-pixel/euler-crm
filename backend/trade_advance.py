@@ -159,6 +159,108 @@ async def open_finance_files(financer: str) -> list:
     return out
 
 
+def _adjustment_day(adj: dict, tranche: dict) -> str:
+    as_of = str(adj.get("asOf") or "")[:10]
+    if _parse_day(as_of):
+        return as_of
+    at = str(adj.get("at") or "")
+    if at:
+        try:
+            dt = datetime.fromisoformat(at.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone(timedelta(hours=5, minutes=30)))
+            return dt.date().isoformat()
+        except ValueError:
+            pass
+    return str(tranche.get("drawnOn") or "")[:10]
+
+
+async def adjusted_finance_files() -> dict:
+    """Read-only list of files adjusted against each financer's Trade Advances."""
+    tranches = await _db()[COLLECTION].find({}).sort(
+        [("drawnOn", 1), ("createdAt", 1)]).to_list(None)
+    tranches = [t for t in tranches if not t.get("pendingDeletion")]
+
+    file_numbers = set()
+    lead_ids = set()
+    for t in tranches:
+        for adj in (t.get("adjustments") or []):
+            fn = str(adj.get("financeFileNumber") or "").strip()
+            if fn:
+                file_numbers.add(fn)
+            elif adj.get("leadId"):
+                lead_ids.add(adj["leadId"])
+
+    files_by_number = {}
+    files_by_lead = {}
+    if file_numbers:
+        async for f in _db().finance.find({"fileNumber": {"$in": list(file_numbers)}}):
+            files_by_number[str(f.get("fileNumber") or "").strip()] = f
+    if lead_ids:
+        async for f in _db().finance.find({"leadId": {"$in": list(lead_ids)}}):
+            files_by_lead.setdefault(f.get("leadId"), f)
+
+    financers = {}
+    rows = []
+    for t in tranches:
+        financer = str(t.get("financer") or "").strip()
+        key = financer.lower()
+        summary = financers.setdefault(key, {
+            "financer": financer, "drawnAmount": 0.0, "adjustedAmount": 0.0,
+            "balance": 0.0, "fileCount": 0,
+        })
+        summary["drawnAmount"] = ce.round2(summary["drawnAmount"] + ce.num(t.get("drawnAmount")))
+        summary["balance"] = ce.round2(
+            summary["balance"] + (balance_of(t) if (t.get("status") or STATUS_OPEN) == STATUS_OPEN else 0.0))
+
+        grouped = {}
+        for i, adj in enumerate(t.get("adjustments") or []):
+            amount = ce.round2(ce.num(adj.get("amount")))
+            if amount <= 0:
+                continue
+            fn = str(adj.get("financeFileNumber") or "").strip()
+            lead_id = adj.get("leadId") or ""
+            f = files_by_number.get(fn) if fn else files_by_lead.get(lead_id)
+            f = f or {}
+            display_fn = fn or str(f.get("fileNumber") or "").strip()
+            group_key = display_fn or lead_id or f"adjustment-{i}"
+            day = _adjustment_day(adj, t)
+            if group_key not in grouped:
+                grouped[group_key] = {
+                    "id": f"{t.get('trancheId')}-{i}",
+                    "financer": financer,
+                    "trancheId": t.get("trancheId") or "",
+                    "drawnOn": str(t.get("drawnOn") or "")[:10],
+                    "drawnAmount": ce.round2(ce.num(t.get("drawnAmount"))),
+                    "reference": t.get("reference") or "",
+                    "taStatus": t.get("status") or STATUS_OPEN,
+                    "fileNumber": display_fn,
+                    "leadId": lead_id or f.get("leadId") or "",
+                    "customerName": f.get("customerName") or adj.get("customerName") or "",
+                    "adjustedAmount": 0.0,
+                    "adjustedOn": day,
+                    "fileOutstanding": ce.round2(ce.num(f.get("fileOutstanding"))) if f else None,
+                    "remaining": effective_file_open(f) if f else None,
+                    "fileStatus": f.get("status") or "",
+                }
+                rows.append(grouped[group_key])
+            r = grouped[group_key]
+            r["adjustedAmount"] = ce.round2(r["adjustedAmount"] + amount)
+            if day > r["adjustedOn"]:
+                r["adjustedOn"] = day
+            summary["adjustedAmount"] = ce.round2(summary["adjustedAmount"] + amount)
+
+    for key, summary in financers.items():
+        summary["fileCount"] = len({
+            r["fileNumber"] or r["leadId"] or r["id"]
+            for r in rows if r["financer"].lower() == key
+        })
+    return {
+        "financers": sorted(financers.values(), key=lambda x: x["financer"].lower()),
+        "rows": rows,
+    }
+
+
 async def create_tranche(*, financer: str, amount: float, drawn_on: Optional[str] = None,
                          reference: str = "", act: Optional[dict] = None,
                          adjust_file_numbers: Optional[list] = None,

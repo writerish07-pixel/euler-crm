@@ -13368,6 +13368,13 @@ async def list_trade_advance_open_files(financer: str = ""):
     return await ta.open_finance_files(financer)
 
 
+@api.get("/trade-advances/adjusted-files", dependencies=[Depends(money_desk_only)])
+async def list_trade_advance_adjusted_files():
+    """Files adjusted against Trade Advances, for each financer."""
+    import trade_advance as ta
+    return await ta.adjusted_finance_files()
+
+
 @api.post("/trade-advances", dependencies=[Depends(money_desk_only)])
 async def create_trade_advance(body: TradeAdvanceIn, act=Depends(actor)):
     """Record a new Trade Advance draw (e.g. Shriram ₹1 Cr)."""
@@ -19461,6 +19468,7 @@ CRITICAL_ENDPOINTS = [
     ("GET", "/api/finance"), ("POST", "/api/finance/{file_number}/receipt"),
     ("GET", "/api/trade-advances"), ("GET", "/api/trade-advances/open-files"), ("POST", "/api/trade-advances"),
     ("POST", "/api/trade-advances/{tranche_id}/repay"),
+    ("GET", "/api/trade-advances/adjusted-files"),
     ("GET", "/api/trade-advances/{tranche_id}/delete-preview"),
     ("POST", "/api/trade-advances/{tranche_id}/delete"),
     ("GET", "/api/insurance"), ("POST", "/api/insurance"), ("POST", "/api/insurance/{entry_id}/receipt"),
