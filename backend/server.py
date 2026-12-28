@@ -419,11 +419,12 @@ async def actor(request: Request, user=Depends(current_user)):
 
 
 async def write_audit(act, action, module, *, leadId="", paymentId="", claimId="",
-                      financeFileNumber="", reportRef="", old=None, new=None):
+                      financeFileNumber="", reportRef="", old=None, new=None,
+                      auditId=None):
     """Append-only. No financial record should change without an audit entry."""
     act = act or {}
     entry = {
-        "auditId": f"AUD{uuid.uuid4().hex[:14]}",
+        "auditId": auditId or f"AUD{uuid.uuid4().hex[:14]}",
         "timestamp": now_iso(),
         "user": act.get("email") or "system",
         "name": act.get("name") or "",
@@ -435,7 +436,15 @@ async def write_audit(act, action, module, *, leadId="", paymentId="", claimId="
         "financeFileNumber": financeFileNumber, "reportRef": reportRef,
         "oldValue": old, "newValue": new,
     }
-    await db.audit_log.insert_one(dict(entry))
+    if auditId:
+        # A stable _id makes a retried or concurrent audit write insert only once.
+        try:
+            await db.audit_log.update_one(
+                {"_id": auditId}, {"$setOnInsert": dict(entry)}, upsert=True)
+        except DuplicateKeyError:
+            pass
+    else:
+        await db.audit_log.insert_one(dict(entry))
     return entry
 
 
