@@ -419,11 +419,12 @@ async def actor(request: Request, user=Depends(current_user)):
 
 
 async def write_audit(act, action, module, *, leadId="", paymentId="", claimId="",
-                      financeFileNumber="", reportRef="", old=None, new=None):
+                      financeFileNumber="", reportRef="", old=None, new=None,
+                      auditId=None):
     """Append-only. No financial record should change without an audit entry."""
     act = act or {}
     entry = {
-        "auditId": f"AUD{uuid.uuid4().hex[:14]}",
+        "auditId": auditId or f"AUD{uuid.uuid4().hex[:14]}",
         "timestamp": now_iso(),
         "user": act.get("email") or "system",
         "name": act.get("name") or "",
@@ -435,7 +436,15 @@ async def write_audit(act, action, module, *, leadId="", paymentId="", claimId="
         "financeFileNumber": financeFileNumber, "reportRef": reportRef,
         "oldValue": old, "newValue": new,
     }
-    await db.audit_log.insert_one(dict(entry))
+    if auditId:
+        # A stable _id makes a retried or concurrent audit write insert only once.
+        try:
+            await db.audit_log.update_one(
+                {"_id": auditId}, {"$setOnInsert": dict(entry)}, upsert=True)
+        except DuplicateKeyError:
+            pass
+    else:
+        await db.audit_log.insert_one(dict(entry))
     return entry
 
 
@@ -13368,6 +13377,13 @@ async def list_trade_advance_open_files(financer: str = ""):
     return await ta.open_finance_files(financer)
 
 
+@api.get("/trade-advances/adjusted-files", dependencies=[Depends(money_desk_only)])
+async def list_trade_advance_adjusted_files():
+    """Files adjusted against Trade Advances, for each financer."""
+    import trade_advance as ta
+    return await ta.adjusted_finance_files()
+
+
 @api.post("/trade-advances", dependencies=[Depends(money_desk_only)])
 async def create_trade_advance(body: TradeAdvanceIn, act=Depends(actor)):
     """Record a new Trade Advance draw (e.g. Shriram ₹1 Cr)."""
@@ -13410,6 +13426,40 @@ async def repay_trade_advance(tranche_id: str, body: TradeAdvanceRepayIn, act=De
                       new={"trancheId": tranche_id, "amount": body.amount,
                            "balance": row.get("balance"), "status": row.get("status")})
     return row
+
+
+class TradeAdvanceDeleteIn(BaseModel):
+    reason: str = ""
+    revision: Optional[str] = None
+
+
+@api.get("/trade-advances/{tranche_id}/delete-preview", dependencies=[Depends(owner_only)])
+async def preview_delete_trade_advance(tranche_id: str):
+    """Show the adjustments that deleting this Trade Advance will reverse."""
+    import trade_advance as ta
+    try:
+        return await ta.deletion_preview(tranche_id)
+    except ta.TradeAdvanceNotFound as e:
+        raise HTTPException(404, str(e))
+
+
+@api.post("/trade-advances/{tranche_id}/delete", dependencies=[Depends(owner_only)])
+async def delete_trade_advance(tranche_id: str, body: TradeAdvanceDeleteIn, act=Depends(actor)):
+    """Owner-only. Delete a wrongly recorded Trade Advance and reverse its adjustments."""
+    import trade_advance as ta
+    try:
+        result = await ta.delete_tranche(
+            tranche_id, reason=body.reason, revision=body.revision, act=act)
+    except ta.TradeAdvanceNotFound as e:
+        raise HTTPException(404, str(e))
+    except ta.TradeAdvanceChanged as e:
+        raise HTTPException(409, str(e))
+    if result.get("reversedFiles"):
+        try:
+            await rebuild_finance_views()
+        except Exception:
+            logging.exception("finance views rebuild after deleting Trade Advance %s failed", tranche_id)
+    return result
 
 
 def _decorate_finance_file(f):
@@ -19427,6 +19477,9 @@ CRITICAL_ENDPOINTS = [
     ("GET", "/api/finance"), ("POST", "/api/finance/{file_number}/receipt"),
     ("GET", "/api/trade-advances"), ("GET", "/api/trade-advances/open-files"), ("POST", "/api/trade-advances"),
     ("POST", "/api/trade-advances/{tranche_id}/repay"),
+    ("GET", "/api/trade-advances/adjusted-files"),
+    ("GET", "/api/trade-advances/{tranche_id}/delete-preview"),
+    ("POST", "/api/trade-advances/{tranche_id}/delete"),
     ("GET", "/api/insurance"), ("POST", "/api/insurance"), ("POST", "/api/insurance/{entry_id}/receipt"),
     ("GET", "/api/insurance/agents-rollup"), ("GET", "/api/insurance/receipts"),
     ("GET", "/api/insurance-agents"), ("POST", "/api/insurance-agents"),

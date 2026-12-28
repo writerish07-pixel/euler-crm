@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState, useCallback } from "react";
+import React, { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { Landmark } from "lucide-react";
@@ -129,7 +129,7 @@ export default function Finance() {
       <PeriodBar month={period.month} year={period.year} onChange={period.onChange} />
 
       {isMoneyDesk && (
-        <TradeAdvanceCard tick={taTick} onChanged={() => { setTaTick((n) => n + 1); load(); }} />
+        <TradeAdvanceCard tick={taTick} onOpenLead={openLead} onChanged={() => { setTaTick((n) => n + 1); load(); }} />
       )}
 
       {byFinancer.length > 0 && (
@@ -270,14 +270,275 @@ export default function Finance() {
   );
 }
 
-function TradeAdvanceCard({ tick, onChanged }) {
+function TradeAdvanceDeleteModal({ trancheId, onClose, onDone }) {
+  const [preview, setPreview] = useState(null);
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const path = `/trade-advances/${encodeURIComponent(trancheId)}`;
+
+  const loadPreview = useCallback(async () => {
+    try {
+      setPreview(await get(`${path}/delete-preview`));
+    } catch (e) {
+      setPreview(null);
+      setError(apiErrorMessage(e, "Could not load Trade Advance adjustments"));
+    }
+  }, [path]);
+
+  useEffect(() => { loadPreview(); }, [loadPreview]);
+
+  const submit = async () => {
+    if (busy || !preview) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await post(`${path}/delete`, {
+        reason: reason.trim(), revision: preview.revision,
+      }, { retry: false });
+      const reversed = Number(result?.reversedAmount) || 0;
+      toast.success(reversed > 0
+        ? `Trade Advance deleted — reversed ${inr(reversed)} of adjustments`
+        : "Trade Advance deleted");
+      onDone();
+    } catch (e) {
+      const message = apiErrorMessage(e, "Could not delete Trade Advance");
+      setError(message);
+      if (e?.response?.status === 409) {
+        setPreview(null);
+        await loadPreview();
+      }
+      setBusy(false);
+    }
+  };
+
+  const adjustments = preview?.adjustments || [];
+  return (
+    <Modal onClose={() => { if (!busy) onClose(); }} width="max-w-2xl">
+      <div className="overflow-y-auto overscroll-contain p-6" data-testid="ta-delete-modal">
+        <h3 className="font-heading text-lg font-bold text-ink mb-1">Delete Trade Advance?</h3>
+        {error ? <p role="alert" className="text-sm text-rose-700 mb-3">{error}</p> : null}
+        {!preview && !error ? <p className="text-sm text-ink-soft">Loading adjustments…</p> : null}
+        {preview && (
+          <>
+            <p className="text-sm text-ink mb-3">
+              <strong>{preview.financer}</strong> · {inr(preview.drawnAmount)} · drawn {fmtDate(preview.drawnOn)}
+              {preview.reference ? ` · ${preview.reference}` : ""}
+            </p>
+            {adjustments.length > 0 ? (
+              <>
+                <p className="text-sm text-ink-soft mb-3">
+                  Deleting this Trade Advance will reverse {inr(preview.reversedAmount)} of adjustments.
+                  Those amounts will become outstanding again with the financer, unless the finance file
+                  has already been received or settled.
+                </p>
+                <div className="overflow-x-auto border border-line rounded-lg mb-3">
+                  <table className="w-full text-sm">
+                    <thead className="bg-zinc-50 text-xs text-ink-soft">
+                      <tr>
+                        <th className="text-left p-2">File / Lead</th>
+                        <th className="text-left p-2">Customer</th>
+                        <th className="text-right p-2">Adjustment to reverse</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {adjustments.map((a, i) => (
+                        <tr key={i} className="border-t border-line">
+                          <td className="p-2">{a.financeFileNumber || a.leadId || "—"}</td>
+                          <td className="p-2">{a.customerName || "—"}</td>
+                          <td className="p-2 text-right whitespace-nowrap">{inr(a.amount)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            ) : (
+              <p className="text-sm text-ink-soft mb-3">This Trade Advance has no adjustments to reverse.</p>
+            )}
+            {Number(preview.repaid) > 0 ? (
+              <p className="text-sm text-amber-700 mb-3">
+                This Trade Advance has {inr(preview.repaid)} recorded as repaid. Deleting it will also remove that repayment record.
+              </p>
+            ) : null}
+            <p className="text-xs text-ink-soft mb-4">
+              Customer payments and adjustments from other Trade Advances will stay as they are.
+            </p>
+            <Field label="Reason (optional)">
+              <Input data-testid="ta-delete-reason" value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                placeholder="Wrong amount or wrong financer" disabled={busy || preview.deletionPending} />
+            </Field>
+          </>
+        )}
+        <div className="flex justify-end gap-2 mt-5">
+          <Button variant="secondary" onClick={onClose} disabled={busy} data-testid="ta-delete-cancel">Cancel</Button>
+          <Button variant="danger" onClick={submit} disabled={busy || !preview} data-testid="ta-confirm-delete-btn">
+            {busy ? "Deleting…" : "Delete Trade Advance"}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function TradeAdvanceAdjustedFiles({ financers, refreshKey, selectedFinancer, setSelectedFinancer,
+                                      selectedTranche, setSelectedTranche, onOpenLead }) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const [search, setSearch] = useState("");
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setError("");
+    setData(null);
+    get("/trade-advances/adjusted-files")
+      .then((d) => { if (!cancelled) setData(d); })
+      .catch((e) => {
+        if (!cancelled) setError(apiErrorMessage(e, "Could not load files adjusted against Trade Advance"));
+      });
+    return () => { cancelled = true; };
+  }, [refreshKey, retry]);
+
+  const norm = (v) => String(v || "").trim().toLowerCase();
+  const options = useMemo(() => {
+    const map = new Map();
+    [...(data?.financers || []).map((f) => f.financer), ...(financers || [])].forEach((f) => {
+      const key = norm(f);
+      if (key && !map.has(key)) map.set(key, String(f).trim());
+    });
+    return [...map.entries()].sort((a, b) => a[1].localeCompare(b[1]));
+  }, [data, financers]);
+
+  const financerRows = (data?.rows || []).filter(
+    (r) => !selectedFinancer || norm(r.financer) === selectedFinancer);
+  const tranches = useMemo(() => {
+    const map = new Map();
+    (data?.rows || []).forEach((r) => {
+      if (!selectedFinancer || norm(r.financer) === selectedFinancer) {
+        if (!map.has(r.trancheId)) map.set(r.trancheId, r);
+      }
+    });
+    return [...map.values()];
+  }, [data, selectedFinancer]);
+
+  const term = norm(search);
+  const visible = financerRows.filter((r) => {
+    if (selectedTranche && r.trancheId !== selectedTranche) return false;
+    if (!term) return true;
+    return [r.fileNumber, r.leadId, r.customerName, r.financer, r.reference, r.trancheId]
+      .some((v) => norm(v).includes(term));
+  });
+  const total = Math.round(visible.reduce((sum, r) => sum + (Number(r.adjustedAmount) || 0), 0) * 100) / 100;
+  const fileCount = new Set(visible.map((r) => r.fileNumber || r.leadId || r.id)).size;
+
+  const summaries = (data?.financers || []).filter((f) => f.fileCount > 0);
+
+  return (
+    <div data-testid="ta-adjusted-files">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-3">
+        <Field label="Financer">
+          <Select data-testid="ta-adjusted-financer" value={selectedFinancer}
+            onChange={(e) => { setSelectedFinancer(e.target.value); setSelectedTranche(""); }}>
+            <option value="">All financers</option>
+            {options.map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+          </Select>
+        </Field>
+        <Field label="Trade Advance">
+          <Select data-testid="ta-adjusted-tranche" value={selectedTranche}
+            onChange={(e) => setSelectedTranche(e.target.value)}>
+            <option value="">All Trade Advances</option>
+            {tranches.map((r) => (
+              <option key={r.trancheId} value={r.trancheId}>
+                {r.financer} · {inr(r.drawnAmount)} · {fmtDate(r.drawnOn)}{r.reference ? ` · ${r.reference}` : ""}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        <Field label="Search">
+          <Input data-testid="ta-adjusted-search" value={search} onChange={(e) => setSearch(e.target.value)}
+            placeholder="File #, lead or customer" />
+        </Field>
+      </div>
+
+      {error ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-rose-700">
+          <span>{error}</span>
+          <Button variant="secondary" onClick={() => setRetry((n) => n + 1)}>Retry</Button>
+        </div>
+      ) : !data ? (
+        <p className="text-sm text-ink-soft py-4">Loading adjusted files…</p>
+      ) : (
+        <>
+          {!selectedFinancer && summaries.length > 0 && (
+            <div className="flex flex-wrap gap-2 mb-3" data-testid="ta-adjusted-financer-summary">
+              {summaries.map((f) => (
+                <Button key={norm(f.financer)} variant="secondary" className="!py-1 !px-2 text-xs"
+                  data-testid={`ta-adjusted-by-${f.financer}`}
+                  onClick={() => { setSelectedFinancer(norm(f.financer)); setSelectedTranche(""); }}>
+                  {f.financer}: {f.fileCount} file{f.fileCount === 1 ? "" : "s"} · {inr(f.adjustedAmount)}
+                </Button>
+              ))}
+            </div>
+          )}
+          <div className="flex flex-wrap justify-between gap-2 mb-2 text-sm" data-testid="ta-adjusted-summary">
+            <span>{fileCount} file{fileCount === 1 ? "" : "s"} adjusted</span>
+            <span>Total adjusted against TA: <strong>{inr(total)}</strong></span>
+          </div>
+          <Table
+            rowKey="id"
+            rows={visible}
+            empty="No files adjusted against Trade Advance for this selection"
+            columns={[
+              { key: "financer", label: "Financer", render: (r) => <Badge tone="bg-indigo-50 text-indigo-700 ring-indigo-600/20">{r.financer}</Badge> },
+              { key: "fileNumber", label: "File #", mono: true, render: (r) => r.fileNumber || "—" },
+              { key: "leadId", label: "Lead", render: (r) => <LeadLink leadId={r.leadId} onOpen={onOpenLead} /> },
+              { key: "customerName", label: "Customer", render: (r) => r.customerName || "—" },
+              { key: "trancheId", label: "Trade Advance", render: (r) => (
+                <div>
+                  <div>{inr(r.drawnAmount)} · {fmtDate(r.drawnOn)}</div>
+                  <div className="text-xs text-ink-soft">{r.reference || r.trancheId}</div>
+                </div>
+              ) },
+              { key: "adjustedOn", label: "Adjusted on", render: (r) => fmtDate(r.adjustedOn) },
+              { key: "adjustedAmount", label: "TA adjusted", align: "right", mono: true, render: (r) => inr(r.adjustedAmount) },
+              { key: "remaining", label: "File remaining", align: "right", mono: true,
+                render: (r) => r.remaining == null ? "—" : inr(r.remaining) },
+            ]}
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
+function TradeAdvanceCard({ tick, onChanged, onOpenLead }) {
+  const { isOwner } = useAuth();
+  const [tab, setTab] = useState("draws");
+  const [selectedFinancer, setSelectedFinancer] = useState("");
+  const [selectedTranche, setSelectedTranche] = useState("");
+  const [refreshKey, setRefreshKey] = useState(0);
   const [rows, setRows] = useState([]);
   const [financers, setFinancers] = useState([]);
   const [draw, setDraw] = useState(false);
   const [repayId, setRepayId] = useState("");
+  const [deleteId, setDeleteId] = useState("");
+  const [showClosed, setShowClosed] = useState(false);
+  const loadSeq = useRef(0);
   const load = useCallback(() => {
-    get("/trade-advances", { status: "Open" }).then(setRows).catch(() => setRows([]));
-  }, []);
+    const seq = ++loadSeq.current;
+    setRefreshKey((n) => n + 1);
+    const request = isOwner
+      ? Promise.all([
+          get("/trade-advances", { status: showClosed ? "Closed" : "Open" }),
+          get("/trade-advances", { status: "Deleting" }),
+        ]).then(([main, pending]) => showClosed ? main : [...main, ...pending])
+      : get("/trade-advances", { status: "Open" });
+    request
+      .then((data) => { if (seq === loadSeq.current) setRows(data); })
+      .catch(() => { if (seq === loadSeq.current) setRows([]); });
+  }, [isOwner, showClosed]);
   useEffect(() => { load(); }, [load, tick]);
   useEffect(() => {
     get("/masters").then((m) => setFinancers(m?.financers || [])).catch(() => setFinancers([]));
@@ -293,16 +554,58 @@ function TradeAdvanceCard({ tick, onChanged }) {
             cover that file&apos;s open amount (not cash Disbursed). WhatsApp daily at 10:30 IST.
           </p>
         </div>
-        <Button data-testid="ta-record-draw-btn" onClick={() => setDraw(true)}>
-          Record TA draw
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          {isOwner && tab === "draws" && (
+            <Button variant="secondary" data-testid="ta-toggle-closed"
+              onClick={() => { setRows([]); setShowClosed((v) => !v); }}>
+              {showClosed ? "Show open TA" : "Show closed TA"}
+            </Button>
+          )}
+          <Button data-testid="ta-record-draw-btn" onClick={() => setDraw(true)}>
+            Record TA draw
+          </Button>
+        </div>
       </div>
+      <div className="flex flex-wrap gap-2 my-3" role="tablist" aria-label="Trade Advance views">
+        {[["draws", "Trade Advances"], ["adjusted", "Adjusted files"]].map(([key, label]) => (
+          <button key={key} type="button" role="tab" aria-selected={tab === key}
+            data-testid={`ta-tab-${key}`}
+            onClick={() => setTab(key)}
+            className={`px-3 py-1.5 text-sm rounded-md ${tab === key ? "bg-cobalt text-white" : "bg-white text-ink ring-1 ring-inset ring-line"}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {tab === "adjusted" ? (
+        <TradeAdvanceAdjustedFiles
+          financers={financers}
+          refreshKey={refreshKey}
+          selectedFinancer={selectedFinancer}
+          setSelectedFinancer={setSelectedFinancer}
+          selectedTranche={selectedTranche}
+          setSelectedTranche={setSelectedTranche}
+          onOpenLead={onOpenLead}
+        />
+      ) : (
       <Table
         rowKey="trancheId"
         columns={[
           { key: "financer", label: "Financer", render: (r) => <Badge tone="bg-indigo-50 text-indigo-700 ring-indigo-600/20">{r.financer}</Badge> },
           { key: "drawnAmount", label: "Drawn", align: "right", mono: true, render: (r) => inr(r.drawnAmount) },
-          { key: "consumed", label: "Consumed", align: "right", mono: true, render: (r) => inr(r.consumed) },
+          { key: "consumed", label: "Consumed", align: "right", mono: true, render: (r) => (
+            Number(r.consumed) > 0 && r.status !== "Deleting" ? (
+              <button type="button" className="text-cobalt underline underline-offset-2"
+                title="View files adjusted against this Trade Advance"
+                data-testid={`ta-view-files-${r.trancheId}`}
+                onClick={() => {
+                  setSelectedFinancer(String(r.financer || "").trim().toLowerCase());
+                  setSelectedTranche(r.trancheId);
+                  setTab("adjusted");
+                }}>
+                {inr(r.consumed)}
+              </button>
+            ) : inr(r.consumed)
+          ) },
           { key: "balance", label: "Balance", align: "right", mono: true, render: (r) => (
             <span className={r.balance < 1000000 ? "text-amber-700 font-semibold" : ""}>{inr(r.balance)}</span>
           ) },
@@ -312,14 +615,26 @@ function TradeAdvanceCard({ tick, onChanged }) {
             <span className={r.daysLeft <= 5 ? "text-red-600 font-semibold" : ""}>{r.daysLeft}</span>
           ) },
           { key: "actions", label: "", render: (r) => (
-            <Button variant="secondary" className="!py-1 !px-2 text-xs"
-              data-testid={`ta-repay-${r.trancheId}`}
-              onClick={() => setRepayId(r.trancheId)}>Clear / repay</Button>
+            <div className="flex flex-wrap gap-1">
+              {r.status !== "Closed" && r.status !== "Deleting" && (
+                <Button variant="secondary" className="!py-1 !px-2 text-xs"
+                  data-testid={`ta-repay-${r.trancheId}`}
+                  onClick={() => setRepayId(r.trancheId)}>Clear / repay</Button>
+              )}
+              {isOwner && (
+                <Button variant="secondary" className="!py-1 !px-2 text-xs !text-red-600"
+                  data-testid={`ta-delete-${r.trancheId}`}
+                  onClick={() => setDeleteId(r.trancheId)}>
+                  {r.status === "Deleting" ? "Retry delete" : "Delete"}
+                </Button>
+              )}
+            </div>
           ) },
         ]}
         rows={rows}
-        empty="No open Trade Advance — record a draw when the financer credits the dealer"
+        empty={showClosed ? "No closed Trade Advance" : "No open Trade Advance — record a draw when the financer credits the dealer"}
       />
+      )}
       {draw && (
         <TradeAdvanceDrawModal
           financers={financers}
@@ -332,6 +647,16 @@ function TradeAdvanceCard({ tick, onChanged }) {
           tranche={rows.find((r) => r.trancheId === repayId)}
           onClose={() => setRepayId("")}
           onDone={() => { setRepayId(""); load(); onChanged?.(); }}
+        />
+      )}
+      {deleteId && isOwner && (
+        <TradeAdvanceDeleteModal
+          trancheId={deleteId}
+          onClose={() => { setDeleteId(""); load(); onChanged?.(); }}
+          onDone={() => {
+            if (selectedTranche === deleteId) setSelectedTranche("");
+            setDeleteId(""); load(); onChanged?.();
+          }}
         />
       )}
     </Card>
